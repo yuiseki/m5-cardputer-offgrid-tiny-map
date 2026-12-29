@@ -1,0 +1,22 @@
+// Pure parser for vim-style `:command` strings entered in the bottom bar.
+// Extracted from main.cpp so command routing can be tested without hardware.
+#pragma once
+
+enum class ExCmd {
+  Empty,
+  Maps,
+  MapsReset,
+  Wifi,
+  Wigle,
+  Gpx,
+  Log,
+  Ss,
+  Vmap,
+  Intro,
+  VtClear,
+  Unknown,
+};
+
+// Leading spaces are ignored; anything unrecognized returns ExCmd::Unknown.
+// `argOut` (optional) receives the trimmed command string (for error messages).
+ExCmd parseExCmd(const char *raw, const char **trimmedOut = nullptr);

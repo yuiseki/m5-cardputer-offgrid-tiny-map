@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <string>
 #include <string.h>
 
 static int fails = 0, checks = 0;
@@ -168,6 +169,103 @@ int main() {
   }
 
   free(buf);
+
+  // ---- Synthetic PBF edge cases (independent of external fixtures) ----
+  {
+    auto pbVarint = [](std::string &out, uint64_t v) {
+      do { uint8_t b = (uint8_t)(v & 0x7F); v >>= 7; if (v) b |= 0x80; out.push_back((char)b); } while (v);
+    };
+    auto pbKey = [&](std::string &out, uint32_t fn, uint32_t wt) { pbVarint(out, ((uint64_t)fn << 3) | wt); };
+    auto pbBytes = [&](std::string &out, uint32_t fn, const std::string &val) {
+      pbKey(out, fn, 2); pbVarint(out, val.size()); out.append(val);
+    };
+    auto pbZig = [](int32_t v) -> uint32_t { return ((uint32_t)v << 1) ^ (uint32_t)(v >> 31); };
+    auto cmdInt = [](uint32_t op, uint32_t count) -> uint32_t { return (op & 7u) | (count << 3); };
+
+    // Value messages:
+    //   0: string_value="abcdef"
+    //   1: uint_value=42
+    //   2: sint_value=-7
+    std::string v0; pbBytes(v0, 1, "abcdef");
+    std::string v1; pbKey(v1, 5, 0); pbVarint(v1, 42);
+    std::string v2; pbKey(v2, 6, 0); pbVarint(v2, pbZig(-7));
+
+    // Geometry: two MoveTo+LineTo parts with ClosePath, then an unknown command (op=3)
+    std::string geom;
+    pbVarint(geom, cmdInt(1, 1)); pbVarint(geom, pbZig(10)); pbVarint(geom, pbZig(20));
+    pbVarint(geom, cmdInt(2, 1)); pbVarint(geom, pbZig(5));  pbVarint(geom, pbZig(0));
+    pbVarint(geom, cmdInt(7, 1));
+    pbVarint(geom, cmdInt(1, 1)); pbVarint(geom, pbZig(10)); pbVarint(geom, pbZig(10));
+    pbVarint(geom, cmdInt(2, 1)); pbVarint(geom, pbZig(0));  pbVarint(geom, pbZig(5));
+    pbVarint(geom, cmdInt(3, 1));  // unknown command stops geometry walk safely
+
+    // Feature 1: Polygon with tags {name:"abcdef", rank:42, delta:-7}
+    std::string tagBytes;
+    pbVarint(tagBytes, 0); pbVarint(tagBytes, 0);
+    pbVarint(tagBytes, 1); pbVarint(tagBytes, 1);
+    pbVarint(tagBytes, 2); pbVarint(tagBytes, 2);
+    std::string f1;
+    pbBytes(f1, 2, tagBytes);
+    pbKey(f1, 3, 0); pbVarint(f1, 3);  // Polygon
+    pbBytes(f1, 4, geom);
+
+    // Feature 2: Unknown geometry type (should be skipped)
+    std::string f2;
+    pbKey(f2, 3, 0); pbVarint(f2, 0);  // Unknown
+
+    std::string lyr;
+    pbBytes(lyr, 1, "edge");
+    pbBytes(lyr, 2, f1);
+    pbBytes(lyr, 2, f2);
+    pbBytes(lyr, 3, "name");
+    pbBytes(lyr, 3, "rank");
+    pbBytes(lyr, 3, "delta");
+    pbBytes(lyr, 4, v0);
+    pbBytes(lyr, 4, v1);
+    pbBytes(lyr, 4, v2);
+
+    std::string tile;
+    pbBytes(tile, 3, lyr);
+
+    struct EdgeSink : vtile::Sink {
+      int feats = 0, parts = 0, closedParts = 0;
+      bool strOk = false, truncOk = false, missStrOk = false;
+      long uintVal = 0, sintVal = 0, defVal = 0;
+      bool wantLayer(const char *n) override { return !strcmp(n, "edge"); }
+      bool wantTags() override { return true; }
+      void feature(vtile::GeomType, const vtile::Tags &tags) override {
+        feats++;
+        char b[16];
+        strOk = tags.str("name", b, sizeof(b)) && !strcmp(b, "abcdef");
+        char small[4];
+        truncOk = tags.str("name", small, sizeof(small)) && !strcmp(small, "abc");
+        missStrOk = !tags.str("nope", b, sizeof(b));
+        uintVal = tags.num("rank", -999);
+        sintVal = tags.num("delta", -999);
+        defVal  = tags.num("nope", -999);
+      }
+      void part(const vtile::Pt *, int, vtile::GeomType, bool closed) override {
+        parts++;
+        if (closed) closedParts++;
+      }
+    } es;
+    MemSource s((const uint8_t *)tile.data(), tile.size());
+    ok("edge walk ok", vtile::walk(s, es));
+    ok("edge skips Unknown geom", es.feats == 1);
+    ok("edge two parts emitted", es.parts == 2 && es.closedParts == 2);
+    ok("edge Tags::str exact", es.strOk);
+    ok("edge Tags::str truncated", es.truncOk);
+    ok("edge Tags::str missing", es.missStrOk);
+    ok("edge Tags::num uint", es.uintVal == 42);
+    ok("edge Tags::num sint zigzag", es.sintVal == -7);
+    ok("edge Tags::num default", es.defVal == -999);
+
+    // Empty tile is handled cleanly.
+    EdgeSink emptySink;
+    MemSource emptySrc(nullptr, 0);
+    ok("empty tile walk ok", vtile::walk(emptySrc, emptySink) && emptySink.feats == 0);
+  }
+
   printf("%s  %d checks, %d failures\n", fails ? "FAIL" : "PASS", checks, fails);
   return fails ? 1 : 0;
 }

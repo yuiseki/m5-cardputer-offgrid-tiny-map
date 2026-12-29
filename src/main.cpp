@@ -62,6 +62,7 @@
 #include "track_log.h"       // GPS logger (CSV/GPX, has tests)
 #include "b64.h"            // base64 and CRC32 for ESPREC1 (has tests)
 #include "power_view.h"
+#include "ex_cmd.h"           // Pure vim `:command` parser (has tests)
 #include "screen_sleep.h"     // Battery-level smoothing, voltage trend, labeling (has tests)
 #include "screen_out.h"     // Send the screen over serial (M5SHOT01 / ESPREC1)
 #include "ui_warn.h"        // Warning shown when nothing could be drawn (has tests)
@@ -1042,76 +1043,91 @@ static int rmTreeSd(const char *path) {
   return n;
 }
 
-static void runEx(const char *name) {
-  while (*name == ' ') name++;
-  if (!strcmp(name, "maps")) {
-    uiMode = UI_MAPS;
-    mapsSel = srcActive;
-    snprintf(exMsg, sizeof(exMsg), "");
-  } else if (!strcmp(name, "maps-reset")) {
-    const int got = mapsReset();
-    if (got < 0) snprintf(exMsg, sizeof(exMsg), "maps-reset: needs SD");
-    else snprintf(exMsg, sizeof(exMsg), "maps-reset: %d src, bak=%s", got,
-                      mapsBakOk ? "yes" : "NO");
-    dirty = true;
-  } else if (!strcmp(name, "wifi")) {
-    uiMode = UI_WIFI_LIST;
-    scanSel = 0;
-    wifiScan();
-    snprintf(exMsg, sizeof(exMsg), "");
-  } else if (!strcmp(name, "wigle")) {
-    doWigleLocate();
-  } else if (!strcmp(name, "gpx")) {
-    // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
-    if (trackLogging) trackStop();
-    if (!trackPath[0]) { snprintf(exMsg, sizeof(exMsg), "gpx: no track yet"); }
-    else {
-      const int pts = trackToGpx(trackPath);
-      if (pts < 0) snprintf(exMsg, sizeof(exMsg), "gpx: failed");
-      else snprintf(exMsg, sizeof(exMsg), "gpx: %d pts written", pts);
+static void runEx(const char *raw) {
+  const char *name = "";
+  switch (parseExCmd(raw, &name)) {
+    case ExCmd::Maps:
+      uiMode = UI_MAPS;
+      mapsSel = srcActive;
+      snprintf(exMsg, sizeof(exMsg), "");
+      break;
+    case ExCmd::MapsReset: {
+      const int got = mapsReset();
+      if (got < 0) snprintf(exMsg, sizeof(exMsg), "maps-reset: needs SD");
+      else snprintf(exMsg, sizeof(exMsg), "maps-reset: %d src, bak=%s", got,
+                        mapsBakOk ? "yes" : "NO");
+      dirty = true;
+      break;
     }
-    dirty = true;
-  } else if (!strcmp(name, "log")) {
-    if (trackLogging) {
-      trackStop();
-      snprintf(exMsg, sizeof(exMsg), "log stopped (%lu pts)", (unsigned long)trackCount);
-    } else if (trackStart()) {
-      snprintf(exMsg, sizeof(exMsg), "log -> %s", trackPath);
-    } else {
-      snprintf(exMsg, sizeof(exMsg), "log: needs SD");
+    case ExCmd::Wifi:
+      uiMode = UI_WIFI_LIST;
+      scanSel = 0;
+      wifiScan();
+      snprintf(exMsg, sizeof(exMsg), "");
+      break;
+    case ExCmd::Wigle:
+      doWigleLocate();
+      break;
+    case ExCmd::Gpx:
+      // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
+      if (trackLogging) trackStop();
+      if (!trackPath[0]) { snprintf(exMsg, sizeof(exMsg), "gpx: no track yet"); }
+      else {
+        const int pts = trackToGpx(trackPath);
+        if (pts < 0) snprintf(exMsg, sizeof(exMsg), "gpx: failed");
+        else snprintf(exMsg, sizeof(exMsg), "gpx: %d pts written", pts);
+      }
+      dirty = true;
+      break;
+    case ExCmd::Log:
+      if (trackLogging) {
+        trackStop();
+        snprintf(exMsg, sizeof(exMsg), "log stopped (%lu pts)", (unsigned long)trackCount);
+      } else if (trackStart()) {
+        snprintf(exMsg, sizeof(exMsg), "log -> %s", trackPath);
+      } else {
+        snprintf(exMsg, sizeof(exMsg), "log: needs SD");
+      }
+      dirty = true;
+      break;
+    case ExCmd::Ss: {
+      char path[32];
+      if (saveScreenshotToSd(path, sizeof(path))) {
+        snprintf(exMsg, sizeof(exMsg), "saved %s", path);
+        Serial.printf("ok ss %s\n", path);
+      } else {
+        snprintf(exMsg, sizeof(exMsg), "ss: needs SD");
+        Serial.println("ok ss: failed (needs SD)");
+      }
+      break;
     }
-    dirty = true;
-  } else if (!strcmp(name, "ss")) {
-    char path[32];
-    if (saveScreenshotToSd(path, sizeof(path))) {
-      snprintf(exMsg, sizeof(exMsg), "saved %s", path);
-      Serial.printf("ok ss %s\n", path);
-    } else {
-      snprintf(exMsg, sizeof(exMsg), "ss: needs SD");
-      Serial.println("ok ss: failed (needs SD)");
-    }
-  } else if (!strcmp(name, "vmap")) {
-    // **Toggle vector rendering.** While on, SD's /map.pmtiles is rendered (off-grid)
-    vectorMode = !vectorMode;
-    dirty = true;
-    snprintf(exMsg, sizeof(exMsg), vectorMode ? "vector map (offline)" : "raster map");
-    exMsgAt = millis();
-  } else if (!strcmp(name, "intro")) {
-    uiMode = UI_ABOUT;
-    snprintf(exMsg, sizeof(exMsg), "");
-  } else if (!strcmp(name, "vtclear")) {
-    // Wipe the raster tile cache (/vtcache) entirely. The next draw re-bakes with the current renderer
-    if (!sdReady) { snprintf(exMsg, sizeof(exMsg), "vtclear: needs SD"); }
-    else {
-      const int n = rmTreeSd("/vtcache");
-      snprintf(exMsg, sizeof(exMsg), "vtclear: %d files removed", n);
-      Serial.printf("ok vtclear %d\n", n);
-    }
-    dirty = true;
-  } else if (!strcmp(name, "")) {
-    snprintf(exMsg, sizeof(exMsg), "");
-  } else {
-    snprintf(exMsg, sizeof(exMsg), "E492: not a command: %.20s", name);
+    case ExCmd::Vmap:
+      // **Toggle vector rendering.** While on, SD's /map.pmtiles is rendered (off-grid)
+      vectorMode = !vectorMode;
+      dirty = true;
+      snprintf(exMsg, sizeof(exMsg), vectorMode ? "vector map (offline)" : "raster map");
+      exMsgAt = millis();
+      break;
+    case ExCmd::Intro:
+      uiMode = UI_ABOUT;
+      snprintf(exMsg, sizeof(exMsg), "");
+      break;
+    case ExCmd::VtClear:
+      // Wipe the raster tile cache (/vtcache) entirely. The next draw re-bakes with the current renderer
+      if (!sdReady) { snprintf(exMsg, sizeof(exMsg), "vtclear: needs SD"); }
+      else {
+        const int n = rmTreeSd("/vtcache");
+        snprintf(exMsg, sizeof(exMsg), "vtclear: %d files removed", n);
+        Serial.printf("ok vtclear %d\n", n);
+      }
+      dirty = true;
+      break;
+    case ExCmd::Empty:
+      snprintf(exMsg, sizeof(exMsg), "");
+      break;
+    case ExCmd::Unknown:
+      snprintf(exMsg, sizeof(exMsg), "E492: not a command: %.20s", name);
+      break;
   }
   exMsgAt = millis();
   dirty = true;
