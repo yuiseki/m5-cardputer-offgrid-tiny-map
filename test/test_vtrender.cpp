@@ -77,7 +77,7 @@ static void writePng(const char *path, const uint16_t *fb, int w, int h) {
     c = crc32b(c ^ 0xFFFFFFFFu, data, n) ^ 0; // recompute properly below
     // Correct approach: CRC over the concatenation of type+data
     uint8_t *tmp = (uint8_t *)malloc(4 + n);
-    memcpy(tmp, type, 4); memcpy(tmp + 4, data, n);
+    memcpy(tmp, type, 4); if (n) memcpy(tmp + 4, data, n);
     be32(cr, crc32b(0, tmp, 4 + n)); free(tmp);
     fwrite(cr, 1, 4, f);
   };

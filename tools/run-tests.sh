@@ -6,6 +6,10 @@
 # Screen, SD, and Wi-Fi can only be verified on real hardware, so they are excluded.
 set -eu
 cd "$(dirname "$0")/.."
+extra_flags="${EXTRA_CXXFLAGS:-}"
+if [ "${SAN:-0}" = "1" ]; then
+  extra_flags="$extra_flags -fsanitize=address,undefined -fno-omit-frame-pointer -g"
+fi
 out=$(mktemp -d)
 # test_vtrender dumps a PNG here for visual inspection. Created up front because
 # the test treats a missing directory as "no picture this time" rather than as a
@@ -31,7 +35,8 @@ for t in test/test_*.cpp; do
     test_far_offsets) extra="src/pmtiles.cpp src/inflate.cpp" ;;
   esac
   echo "== $name"
-  g++ -std=c++17 -Wall -Wextra -Werror -O1 -o "$out/$name" "$t" $src $extra
+  # shellcheck disable=SC2086
+  g++ -std=c++17 -Wall -Wextra -Werror -O1 $extra_flags -o "$out/$name" "$t" $src $extra
   "$out/$name" || fail=1
 done
 exit $fail

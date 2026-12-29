@@ -89,6 +89,101 @@ int main() {
   equ("tid 10/909/403", pmt::zxyToTileId(10,909,403), 1146697);
   equ("tid 14/14552/6451", pmt::zxyToTileId(14,14552,6451), 293554628);
 
+  // 7) parseHeader error paths
+  {
+    pmt::Header ph;
+    uint8_t shortBuf[126] = {0};
+    ok("hdr too short", !pmt::parseHeader(shortBuf, sizeof(shortBuf), ph));
+
+    uint8_t badMagic[127] = {0};
+    badMagic[0] = 'X'; badMagic[7] = 3;
+    ok("hdr bad magic", !pmt::parseHeader(badMagic, sizeof(badMagic), ph));
+
+    uint8_t badVer[127] = {0};
+    const char *m = "PMTiles"; for (int i = 0; i < 7; ++i) badVer[i] = m[i];
+    badVer[7] = 2;
+    ok("hdr wrong version", !pmt::parseHeader(badVer, sizeof(badVer), ph));
+  }
+
+  // 8) Gzip-compressed directory lookup via Comp::Gzip (stored DEFLATE inside gzip wrapper)
+  auto wrapStoredGzip = [](const std::vector<uint8_t> &raw) {
+    std::vector<uint8_t> gz = {0x1F, 0x8B, 0x08, 0x00, 0,0,0,0, 0, 0x03};
+    // Single final uncompressed DEFLATE block (type 0)
+    gz.push_back(0x01);
+    const uint16_t len = (uint16_t)raw.size();
+    const uint16_t nlen = (uint16_t)(~len);
+    gz.push_back((uint8_t)(len & 0xFF)); gz.push_back((uint8_t)(len >> 8));
+    gz.push_back((uint8_t)(nlen & 0xFF)); gz.push_back((uint8_t)(nlen >> 8));
+    gz.insert(gz.end(), raw.begin(), raw.end());
+    for (int i = 0; i < 8; ++i) gz.push_back(0);  // trailer
+    return gz;
+  };
+  {
+    auto d = encodeDir({{10,1,100,1001},{11,1,200,0},{12,1,50,0}});
+    auto gz = wrapStoredGzip(d);
+    MemSource s(gz.data(), gz.size());
+    ok("gzip dir @11", pmt::findEntry(s, 0, (uint32_t)gz.size(), pmt::Comp::Gzip, 11, e));
+    equ("gzip dir @11 off", e.offset, 1100);
+    equ("gzip dir @11 len", e.length, 200);
+    ok("gzip dir missing", !pmt::findEntry(s, 0, (uint32_t)gz.size(), pmt::Comp::Gzip, 9, e));
+    ok("not low mem", !pmt::lastWasLowMemory());
+  }
+
+  // 9) Empty directory and corrupted directory (raw[0]==0)
+  {
+    auto emptyDir = encodeDir({});
+    ok("empty dir returns false", !find(emptyDir, 0, e));
+
+    auto badOffDir = encodeDir({{0, 1, 100, 0}});
+    ok("raw[0]==0 returns false", !find(badOffDir, 0, e));
+  }
+
+  // 10) Shared directory ring reservation + Archive root->leaf end-to-end locate()
+  {
+    ok("reserveDirRing succeeds", pmt::reserveDirRing());
+    const uint64_t targetTid = pmt::zxyToTileId(10, 909, 403);
+    auto leaf = wrapStoredGzip(encodeDir({{targetTid, 1, 4321, 5001}}));
+    auto root = wrapStoredGzip(encodeDir({{0, 0, (uint32_t)leaf.size(), 1}}));
+
+    const uint64_t rootOff = pmt::kHeaderBytes;
+    const uint64_t leafOff = rootOff + root.size();
+    const uint64_t tileOff = leafOff + leaf.size();
+    std::vector<uint8_t> archive(pmt::kHeaderBytes, 0);
+    const char *m = "PMTiles"; for (int i = 0; i < 7; ++i) archive[i] = m[i];
+    archive[7] = 3;
+    auto put = [&](size_t o, uint64_t v) {
+      for (int i = 0; i < 8; ++i) { archive[o + i] = v & 0xFF; v >>= 8; }
+    };
+    put(8, rootOff);  put(16, root.size());
+    put(40, leafOff); put(48, leaf.size());
+    put(56, tileOff); put(64, 10000);
+    archive[97] = 2;  // internal_comp = gzip
+    archive[98] = 2;  // tile_comp = gzip
+    archive[99] = 1;  // mvt
+    archive[100] = 0; archive[101] = 14;
+    archive.insert(archive.end(), root.begin(), root.end());
+    archive.insert(archive.end(), leaf.begin(), leaf.end());
+
+    MemSource src(archive.data(), archive.size());
+    pmt::Archive ar(src);
+    ok("archive open", ar.open());
+    ok("archive open idempotent", ar.open());
+
+    uint64_t off = 0; uint32_t len = 0;
+    ok("archive locate root->leaf", ar.locate(10, 909, 403, off, len));
+    equ("archive tile off", off, tileOff + 5000);
+    equ("archive tile len", len, 4321);
+    ok("archive locate zoom > max", !ar.locate(15, 0, 0, off, len));
+    ok("archive locate missing tile", !ar.locate(10, 0, 0, off, len));
+    ok("archive not low mem", !pmt::lastWasLowMemory());
+
+    // Short source fails Archive::open()
+    uint8_t tiny[10] = {0};
+    MemSource tinySrc(tiny, sizeof(tiny));
+    pmt::Archive badAr(tinySrc);
+    ok("short archive open fails", !badAr.open());
+  }
+
   printf(fails ? "FAIL %d checks, %d failures\n" : "PASS  %d checks, 0 failures\n", checks, fails);
   return fails ? 1 : 0;
 }
