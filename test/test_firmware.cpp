@@ -517,7 +517,7 @@ static std::string world(int maxZoom, const std::string &tile) {
 static void vectorDraws() {
   fake::card.put("/vtcache/3/4/4.565", std::string(176 * 176 * 2, 0));
   fake::card.put("/map.pmtiles", world(3, worldTile()));
-  boot(true, false); type("`");
+  boot(true, false);
   OK(vectorMode);                                              // the archive on the card is enough
   EQ(fake::requests.size(), 0);
   zoom = 3; cmd("center 0 0");
@@ -533,10 +533,23 @@ static void vectorDraws() {
   ex("lang fr"); OK(onScreen("Tokyo")); ex("lang ja"); snprintf(gLang, sizeof(gLang), "en"); localeLoad(); EQS(gLang, "ja");
   OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
 }
+// A new device with a map on its card has no use for Wi-Fi: it opens on the map, not on the setup.
+static void firstBootWithMapSkipsWifiSetup() {
+  fake::card.put("/map.pmtiles", world(2, worldTile()));
+  fake::aps = {{"somewhere", "pw", "AA:BB:CC:00:00:01", -50}};
+  boot(true, false); settle();
+  EQ(uiMode, UI_MAP); OK(vectorMode); OK(onScreen("z0 ")); OK(!onScreen("somewhere"));
+  ex("wifi"); EQ(uiMode, UI_WIFI_LIST); OK(onScreen("somewhere"));   // still there when asked for
+}
+static void firstBootWithoutMapOffersWifi() {
+  fake::aps = {{"somewhere", "pw", "AA:BB:CC:00:00:01", -50}};
+  boot(true, false); settle();
+  EQ(uiMode, UI_WIFI_LIST); OK(onScreen("somewhere"));
+}
 // An archive may stop short of z14, to fit on a small card. Closer in, its last zoom is enlarged.
 static void shallowArchiveIsEnlarged() {
   fake::card.put("/map.pmtiles", world(2, worldTile()));
-  boot(true, false); type("`");
+  boot(true, false);
   zoom = 2; cmd("center 0 0"); OK(!onScreen("map data ends"));
   for (int z : {3, 9, 14, 18}) {                               // the centre stays a corner: land left, sea right
     frame.setTextColor(TFT_BLACK);                             // as drawing a place name leaves it
@@ -554,7 +567,7 @@ static void shallowArchiveIsEnlarged() {
 // must not flash "rendering..." either.
 static void commandLineDoesNotRedrawTheMap() {
   fake::card.put("/map.pmtiles", world(2, worldTile()));
-  boot(true, false); type("`"); zoom = 2; cmd("center 0 0");
+  boot(true, false); zoom = 2; cmd("center 0 0");
   const uint16_t MARK = 0x1234;                                // gone as soon as the map is drawn again
   auto mark = [&] { frame.fillRect(120, 60, 1, 1, MARK); };
   auto kept = [&] { return frame.at(120, 60) == MARK; };
@@ -577,7 +590,7 @@ static void commandLineDoesNotRedrawTheMap() {
 }
 static void vectorCacheIsReused() {
   fake::card.put("/map.pmtiles", world(2, worldTile()));
-  boot(true, false); type("`"); zoom = 2; cmd("center 0 0");
+  boot(true, false); zoom = 2; cmd("center 0 0");
   const std::string first((const char *)frame.getBuffer(), 64800);
   fake::card.nodes.erase("/map.pmtiles");                      // only the cache is left
   type("r");
@@ -591,7 +604,7 @@ static void vectorOverzoom() {
   for (uint32_t x = 14551; x <= 14554; x++) for (uint32_t y = 6449; y <= 6453; y++)
     t[pmt::zxyToTileId(14, x, y)] = mk::gzipStored(mk::tile({w}));
   fake::card.put("/map.pmtiles", mk::pmtiles(t, 14));
-  boot(true, false); type("`");
+  boot(true, false);
   for (int z = 14; z <= 18; z++) {
     zoom = z; cmd("center 35.6812 139.7671");
     int sea = 0;
@@ -601,7 +614,7 @@ static void vectorOverzoom() {
 }
 static void vectorLowMemorySaysSo() {
   fake::card.put("/map.pmtiles", world(1, worldTile()));
-  boot(true, false); type("`");
+  boot(true, false);
   uint8_t *w = inf::acquireWindow(); OK(w != nullptr);          // someone else holds it
   fake::largestBlock = 9000; ex("vtclear"); type("r");
   OK(onScreen("low mem: reboot for offline map"));
@@ -611,7 +624,7 @@ static void vectorLowMemorySaysSo() {
 // left must not be mistaken for the tile from then on.
 static void vectorCardFull() {
   fake::card.put("/map.pmtiles", world(0, worldTile()));
-  boot(true, false); ex("vtclear"); type("`");
+  boot(true, false); ex("vtclear");
   fake::card.nodes.erase("/vtcache");
   for (auto it = fake::card.nodes.begin(); it != fake::card.nodes.end();)
     it = it->first.compare(0, 8, "/vtcache") ? std::next(it) : fake::card.nodes.erase(it);
@@ -626,8 +639,8 @@ static void vectorDamagedCache() {
   // A .pbf cut short by an older firmware: draw what is there, do not hang.
   fake::card.put("/map.pmtiles", world(0, worldTile()));
   fake::card.put("/vtcache/0/0/0.pbf", worldTile().substr(0, 60));
-  boot(true, false); type("`");
-  OK(fake::pushes > 0); tick(5); type("l");
+  boot(true, false);
+  settle(); OK(fake::pushes > 0); type("l");
   OK(true);
 }
 static void vectorDamagedArchive() {
@@ -636,7 +649,7 @@ static void vectorDamagedArchive() {
   for (keep = 0; keep < a.size(); keep += keep < 300 ? 37 : 211)
     scenario("  archive cut short", [] {
       fake::card.put("/map.pmtiles", world(1, worldTile()).substr(0, keep));
-      boot(true, false); type("`");
+      boot(true, false);
       OK(uiMode == UI_MAP); cmd("pmt 1 0 0"); cmd("pmt 0 0 0"); OK(!dirty);
     });
   OK(true);
@@ -647,7 +660,7 @@ static void longLabelIsCutBetweenCharacters() {
   std::string name; for (int i = 0; i < 20; i++) name += "国";
   mk::Layer p("place"); p.add(mk::POINT, {{{2048, 2048}}}, {{"name", mk::Layer::str(name)}, {"rank", mk::Layer::integer(1)}});
   fake::card.put("/map.pmtiles", world(0, mk::tile({p})));
-  boot(true, false); type("`"); zoom = 0; cmd("center 0 0");
+  boot(true, false); zoom = 0; cmd("center 0 0");
   const std::string lbl = fake::card.get("/vtcache/0/0/0.en.lbl");
   OK(lbl.size() > 7); EQ((lbl.size() - 7) % 3, 0); EQ((uint8_t)lbl[6], lbl.size() - 7);
 }
@@ -661,7 +674,7 @@ static void labelsOfNeighbouringTiles() {
     p.add(mk::POINT, {{at}}, {{"name", mk::Layer::str("Else")}, {"rank", mk::Layer::integer(rank++)}});
   p.add(mk::POINT, {{{2048, 1024}}}, {{"name", mk::Layer::str("Here")}, {"rank", mk::Layer::integer(9)}});
   fake::card.put("/map.pmtiles", world(1, mk::tile({p})));
-  boot(true, false); type("`"); zoom = 1; cmd("center 0 0"); type("l");
+  boot(true, false); zoom = 1; cmd("center 0 0"); type("l");
   const std::string lbl = fake::card.get("/vtcache/1/1/0.en.lbl");
   OK(contains(lbl, "Here")); OK(!contains(lbl, "Else"));
 }
@@ -671,7 +684,7 @@ static void labelsKeepTheImportant() {
   for (int i = 0; i < 100; i++)
     p.add(mk::POINT, {{{1500 + i % 10 * 100, 1500 + i / 10 * 80}}}, {{"name", mk::Layer::str("P" + std::to_string(100 - i) + "!")}, {"rank", mk::Layer::integer((uint64_t)(100 - i))}});
   fake::card.put("/map.pmtiles", world(1, mk::tile({p})));
-  boot(true, false); type("`"); zoom = 0; cmd("center 0 0"); OK(onScreen("P1!"));
+  boot(true, false); zoom = 0; cmd("center 0 0"); OK(onScreen("P1!"));
 }
 // Labels stay readable: not under the marker, and not lost for a few pixels at the edge.
 static void labelsMakeWay() {
@@ -680,7 +693,7 @@ static void labelsMakeWay() {
   p.add(mk::POINT, {{{2048 - 1400, 1500}}}, {{"name", mk::Layer::str("AtTheEdge")}, {"rank", mk::Layer::integer(2)}});
   p.add(mk::POINT, {{{3000, 2048 + 52 * 16}}}, {{"name", mk::Layer::str("Low")}, {"rank", mk::Layer::integer(3)}});
   fake::card.put("/map.pmtiles", world(0, mk::tile({p})));
-  boot(true, false); type("`"); zoom = 0; cmd("center 0 0"); ex("gps fake 0 0");
+  boot(true, false); zoom = 0; cmd("center 0 0"); ex("gps fake 0 0");
   for (auto &t : fake::shown) if (t.color == TFT_BLACK) OK(t.y + 8 < mapTop() + mapH());   // nor behind the bottom bar
   int sx, sy; OK(toScreen(0, 0, &sx, &sy)); int under = 0, edge = 0;
   for (auto &t : fake::shown) {
@@ -763,7 +776,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(shallowArchiveIsEnlarged); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);

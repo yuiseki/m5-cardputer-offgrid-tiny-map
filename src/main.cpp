@@ -2430,8 +2430,9 @@ void setup() {
   // **When booting with zero stored credentials, the setup screen opens automatically.**
   // Just flashing a banner briefly leaves a first-time user without a clear next step
   // (and if a cache exists, the map would appear anyway, masking the fact that nothing's configured).
-  // Pressing `esc` exits to the map
-  if (wifiCount() == 0) {
+  // Pressing `esc` exits to the map.
+  // **Not with a map on the card**: that one needs no network, so show it. `:wifi` is there for later
+  if (wifiCount() == 0 && !vectorMode) {
     onboarding = true;
     uiMode = UI_WIFI_LIST;
     scanSel = 0;
