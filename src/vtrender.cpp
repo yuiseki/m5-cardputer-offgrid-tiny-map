@@ -1,3 +1,7 @@
+#if defined(ESP_PLATFORM)
+#pragma GCC optimize("O3")
+#endif
+
 #include "vtrender.h"
 
 #include <string.h>
@@ -20,49 +24,130 @@ void VtRender::setView(int ox, int oy, int pxPerTile, int extent) {
 
 void VtRender::clear(uint16_t color) {
   if (!fb_) return;                                // plane-only rendering
-  for (int i = 0; i < w_ * h_; i++) fb_[i] = color;
+  const int total = w_ * h_;
+  int i = 0;
+  if (((uintptr_t)fb_ & 3u) == 2u && total > 0) {
+    fb_[0] = color;
+    i = 1;
+  }
+  const uint32_t c32 = ((uint32_t)color << 16) | (uint32_t)color;
+  uint32_t *p32 = (uint32_t *)(fb_ + i);
+  const int pairs = (total - i) >> 1;
+  for (int k = 0; k < pairs; ++k) p32[k] = c32;
+  i += pairs << 1;
+  if (i < total) fb_[i] = color;
 }
 
 // The plane is optional. With it, a pixel is only overwritten by something of equal
 // or higher priority, so the order features arrive in stops mattering; without it
 // the write is unconditional, which is the original behaviour.
+// fb may be null when only the plane is wanted: a caller that classifies pixels by
+// layer rather than by colour saves two bytes per pixel, which on this device is
+// the difference between two strips and four.
 static inline void putpx(uint16_t *fb, int w, int h, int x, int y, uint16_t c,
                          uint8_t *prio, uint8_t p) {
-  if (x < 0 || y < 0 || x >= w || y >= h) return;
+  if ((unsigned)x >= (unsigned)w || (unsigned)y >= (unsigned)h) return;
   const int i = y * w + x;
   if (prio) {
     if (p < prio[i]) return;
     prio[i] = p;
   }
-  // fb may be null when only the plane is wanted. A caller that classifies pixels
-  // by layer rather than by colour has no use for the colour buffer, and on a
-  // device where memory decides how many strips a frame takes, two bytes per pixel
-  // is the difference between two strips and four.
   if (fb) fb[i] = c;
+}
+
+static inline void putpxInside(uint16_t *fb, int w, int x, int y, uint16_t c,
+                               uint8_t *prio, uint8_t p) {
+  const int i = y * w + x;
+  if (prio) {
+    if (p < prio[i]) return;
+    prio[i] = p;
+  }
+  if (fb) fb[i] = c;
+}
+
+// Fast horizontal span writer for pre-clamped 0 <= y < h and 0 <= x0 <= x1 < w.
+static inline void fillSpan(uint16_t *fb, int w, int y, int x0, int x1, uint16_t c,
+                            uint8_t *prio, uint8_t pr) {
+  if (x0 > x1) return;
+  const int base = y * w;
+  if (!prio) {
+    if (!fb) return;
+    uint16_t *fp = fb + base;
+    for (int x = x0; x <= x1; ++x) fp[x] = c;
+  } else if (fb) {
+    uint16_t *fp = fb + base;
+    uint8_t *pp = prio + base;
+    for (int x = x0; x <= x1; ++x) {
+      if (pr >= pp[x]) {
+        pp[x] = pr;
+        fp[x] = c;
+      }
+    }
+  } else {
+    uint8_t *pp = prio + base;
+    for (int x = x0; x <= x1; ++x) {
+      if (pr >= pp[x]) pp[x] = pr;
+    }
+  }
 }
 
 static void drawLine(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, int x0, int y0, int x1, int y1,
                      uint16_t c, int r) {
+  // Trivial 2D bounding-box reject: completely outside the current strip / viewport.
+  if ((x0 < -r && x1 < -r) || (x0 >= w + r && x1 >= w + r) ||
+      (y0 < -r && y1 < -r) || (y0 >= h + r && y1 >= h + r)) {
+    return;
+  }
   int dx = x1 - x0, dy = y1 - y0;
   dx = dx < 0 ? -dx : dx;
   dy = dy < 0 ? -dy : dy;
-  int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
   int err = dx - dy;
+
+  // Fast interior path when both endpoints (plus radius r) lie strictly inside the buffer.
+  const bool inside = (x0 >= r && x0 < w - r && x1 >= r && x1 < w - r &&
+                       y0 >= r && y0 < h - r && y1 >= r && y1 < h - r);
+  if (inside) {
+    if (r == 0) {
+      for (;;) {
+        putpxInside(fb, w, x0, y0, c, prio, pr);
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+      }
+    } else {
+      for (;;) {
+        for (int yy = -r; yy <= r; yy++)
+          fillSpan(fb, w, y0 + yy, x0 - r, x0 + r, c, prio, pr);
+        if (x0 == x1 && y0 == y1) break;
+        const int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+      }
+    }
+    return;
+  }
+
   for (;;) {
     for (int yy = -r; yy <= r; yy++)
       for (int xx = -r; xx <= r; xx++) putpx(fb, w, h, x0 + xx, y0 + yy, c, prio, pr);
     if (x0 == x1 && y0 == y1) break;
-    int e2 = 2 * err;
+    const int e2 = 2 * err;
     if (e2 > -dy) { err -= dy; x0 += sx; }
-    if (e2 < dx) { err += dx; y0 += sy; }
+    if (e2 < dx)  { err += dx; y0 += sy; }
   }
 }
 
-static void fillRing(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, const int *sx, const int *sy, int n,
+static void fillRing(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, const int16_t *sx, const int16_t *sy, int n,
                      uint16_t c) {
   if (n < 3) return;
-  int ymin = sy[0], ymax = sy[0];
-  for (int i = 1; i < n; i++) { if (sy[i] < ymin) ymin = sy[i]; if (sy[i] > ymax) ymax = sy[i]; }
+  int ymin = sy[0], ymax = sy[0], xmin = sx[0], xmax = sx[0];
+  for (int i = 1; i < n; i++) {
+    if (sy[i] < ymin) ymin = sy[i]; else if (sy[i] > ymax) ymax = sy[i];
+    if (sx[i] < xmin) xmin = sx[i]; else if (sx[i] > xmax) xmax = sx[i];
+  }
+  if (ymax < 0 || ymin >= h || xmax < 0 || xmin >= w) return;
   if (ymin < 0) ymin = 0;
   if (ymax >= h) ymax = h - 1;
   // **At most 256 intersections per scanline.** z0's ocean (a 1422-point ring) has a lot of
@@ -80,12 +165,16 @@ static void fillRing(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, cons
     for (int a = 1; a < m; a++) { int v = xs[a], b = a - 1; while (b >= 0 && xs[b] > v) { xs[b+1] = xs[b]; b--; } xs[b+1] = v; }
     for (int a = 0; a + 1 < m; a += 2) {
       int x0 = xs[a], x1 = xs[a + 1];
+      if (x1 < 0 || x0 >= w) continue;
       if (x0 < 0) x0 = 0;
       if (x1 >= w) x1 = w - 1;
-      for (int x = x0; x <= x1; x++) putpx(fb, w, h, x, y, c, prio, pr);
+      fillSpan(fb, w, y, x0, x1, c, prio, pr);
     }
   }
 }
+
+static const int POLY_MAXPTS = 6144;             // observed: at z2, ocean features top out at 4202 points
+static const int POLY_MAXRINGS = 128;            // observed: z0's ocean has 86 rings
 
 // **Fills all of a feature's rings together with even-odd (so holes come out correctly).**
 // Filling rings individually makes "a continent (a hole) inside the ocean" get swallowed by the ocean color (z0's Americas disappeared).
@@ -95,14 +184,33 @@ static void fillRings(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, con
   if (nRings < 1) return;
   const int total = ringStart[nRings];
   if (total < 3) return;
-  int ymin = ys[0], ymax = ys[0];
-  for (int i = 1; i < total; i++) { if (ys[i] < ymin) ymin = ys[i]; if (ys[i] > ymax) ymax = ys[i]; }
+
+  int16_t rYmin[POLY_MAXRINGS], rYmax[POLY_MAXRINGS];
+  int ymin = ys[0], ymax = ys[0], xmin = xs[0], xmax = xs[0];
+  for (int rg = 0; rg < nRings; rg++) {
+    const int s = ringStart[rg], n = ringStart[rg + 1] - s;
+    if (n <= 0) { rYmin[rg] = 1; rYmax[rg] = 0; continue; }
+    int16_t rmin = ys[s], rmax = ys[s];
+    for (int i = 0; i < n; i++) {
+      const int16_t px = xs[s + i], py = ys[s + i];
+      if (py < rmin) rmin = py; else if (py > rmax) rmax = py;
+      if (px < xmin) xmin = px; else if (px > xmax) xmax = px;
+    }
+    rYmin[rg] = rmin;
+    rYmax[rg] = rmax;
+    if (rmin < ymin) ymin = rmin;
+    if (rmax > ymax) ymax = rmax;
+  }
+  if (ymax < 0 || ymin >= h || xmax < 0 || xmin >= w) return;
   if (ymin < 0) ymin = 0;
   if (ymax >= h) ymax = h - 1;
+
   int cross[512];
   for (int y = ymin; y <= ymax; y++) {
     int m = 0;
-    for (int rg = 0; rg < nRings; rg++) {        // collect intersections from every ring's edges
+    for (int rg = 0; rg < nRings; rg++) {
+      // Half-open edge rule (yi <= y < yj or yj <= y < yi) can only hit when rYmin <= y < rYmax.
+      if (y < rYmin[rg] || y >= rYmax[rg]) continue;
       const int s = ringStart[rg], n = ringStart[rg + 1] - s;
       for (int i = 0, j = n - 1; i < n; j = i++) {
         const int yi = ys[s + i], yj = ys[s + j];
@@ -115,9 +223,10 @@ static void fillRings(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, con
     for (int a = 1; a < m; a++) { int v = cross[a], b = a - 1; while (b >= 0 && cross[b] > v) { cross[b+1] = cross[b]; b--; } cross[b+1] = v; }
     for (int a = 0; a + 1 < m; a += 2) {
       int x0 = cross[a], x1 = cross[a + 1];
+      if (x1 < 0 || x0 >= w) continue;
       if (x0 < 0) x0 = 0;
       if (x1 >= w) x1 = w - 1;
-      for (int x = x0; x <= x1; x++) putpx(fb, w, h, x, y, c, prio, pr);
+      fillSpan(fb, w, y, x0, x1, c, prio, pr);
     }
   }
 }
@@ -125,9 +234,8 @@ static void fillRings(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, con
 // ---- Color palette (matches cj-maplibre-embedded's Style, logical RGB565) ----------------
 struct FeatStyle { uint16_t color; bool line; int radius; };   // radius < 0: not drawn
 
-static bool eq(const char *a, const char *b) { return a && !strcmp(a, b); }
+static inline bool eq(const char *a, const char *b) { return a && a[0] == b[0] && !strcmp(a, b); }
 
-// (layer name, class) -> color, line-or-fill, line width. over affects road thickness
 static FeatStyle styleFor(const char *layer, const char *cls, int over, int zoom) {
   const int roadW = over > 0 ? 1 : 0;
   if (eq(layer, "water"))    return {vtRgb(0x9C, 0xC2, 0xE5), false, 0};
@@ -175,13 +283,10 @@ static FeatStyle styleFor(const char *layer, const char *cls, int over, int zoom
 
 // Polygon fill **accumulates all of a feature's rings** and then fills with even-odd (to handle holes).
 // The buffer is static (would overflow ESP32's stack). If it overflows, falls back to filling standalone (never crashes).
-static const int POLY_MAXPTS = 6144;             // observed: at z2, ocean features top out at 4202 points
-static const int POLY_MAXRINGS = 128;            // observed: z0's ocean has 86 rings
 static int16_t gPx[POLY_MAXPTS], gPy[POLY_MAXPTS];
 static int gRingStart[POLY_MAXRINGS + 1];
 static int gPolyN = 0, gPolyR = 0;
-// Scratch point list used by lines and the overflow fallback (shared since they're never used at the same time)
-static int gTmpX[vtile::VTILE_MAX_RING], gTmpY[vtile::VTILE_MAX_RING];
+static int16_t gTmpX[vtile::VTILE_MAX_RING], gTmpY[vtile::VTILE_MAX_RING];
 
 // Tile coordinate -> buffer pixel. **Bounded**, because a corrupt tile can hold any
 // 32-bit coordinate: unbounded, the conversion overflows and a line that long is
@@ -195,19 +300,19 @@ static inline int toPx(int32_t v, float scale, int off) {
   return p > 16383 ? 16383 : p < -16383 ? -16383 : p;
 }
 
-// A Sink that colors one layer by class
 struct VtSink : vtile::Sink {
   VtRender *r;
   const char *layer;               // the layer currently being drawn
   FeatStyle cur;
+  bool isBoundaryLowZ = false;
 
-  // Multi-layer mode: names in paint order, or null for the single-layer case.
   const char *const *names = nullptr;
   int nNames = 0;
 
   int indexOf(const char *name) const {
+    const char c0 = name[0];
     for (int i = 0; i < nNames; i++)
-      if (!strcmp(name, names[i])) return i;
+      if (names[i][0] == c0 && !strcmp(name, names[i])) return i;
     return -1;
   }
 
@@ -217,16 +322,22 @@ struct VtSink : vtile::Sink {
   }
 
   void beginLayer(const char *name, int) override {
-    if (!names) return;
-    layer = name;
-    // Position in the caller's list is the paint order, so it is the priority.
-    // Offset by one so that zero means "nothing drawn here yet".
-    const int i = indexOf(name);
-    r->curPrio_ = (uint8_t)(i + 1);
+    if (names) {
+      layer = name;
+      const int i = indexOf(name);
+      r->curPrio_ = (uint8_t)(i + 1);
+    }
+    isBoundaryLowZ = (r->zoom_ < 10 && eq(layer, "boundary"));
   }
-  bool wantTags() override { return true; }
+  bool wantTags() override {
+    // Layers whose style does not depend on any tag need zero tag parsing!
+    if (eq(layer, "water") || eq(layer, "waterway") || eq(layer, "building") || eq(layer, "park"))
+      return false;
+    if (!isBoundaryLowZ && eq(layer, "boundary"))
+      return false;
+    return true;
+  }
 
-  // Fills the accumulated polygon (from the previous feature), including its holes, then clears it
   void flushFill() {
     if (gPolyR > 0) {
       gRingStart[gPolyR] = gPolyN;
@@ -236,10 +347,11 @@ struct VtSink : vtile::Sink {
   }
 
   void feature(vtile::GeomType, const vtile::Tags &tags) override {
-    flushFill();                                 // this fills the previous feature (cur is still the old one here)
+    flushFill();
     char cls[24];
-    cur = styleFor(layer, tags.str("class", cls, sizeof(cls)) ? cls : nullptr, r->over_, r->zoom_);
-    if (r->zoom_ < 10 && !strcmp(layer, "boundary") && tags.num("maritime", 0)) cur.radius = -1;
+    const char *clsPtr = (tags.nPairs > 0 && tags.str("class", cls, sizeof(cls))) ? cls : nullptr;
+    cur = styleFor(layer, clsPtr, r->over_, r->zoom_);
+    if (isBoundaryLowZ && tags.nPairs > 0 && tags.num("maritime", 0)) cur.radius = -1;
     if (r->swap_) cur.color = (uint16_t)((cur.color << 8) | (cur.color >> 8));
   }
   void endLayer() override { flushFill(); }
@@ -247,36 +359,36 @@ struct VtSink : vtile::Sink {
 
   void part(const vtile::Pt *pts, int n, vtile::GeomType, bool) override {
     if (n < 2 || cur.radius < 0) return;
-    if (cur.line) {                              // lines have no holes, so draw immediately
+    if (cur.line) {
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
       for (int i = 0; i < m; i++) {
-        gTmpX[i] = toPx(pts[i].x, r->scale_, r->offx_);
-        gTmpY[i] = toPx(pts[i].y, r->scale_, r->offy_);
+        gTmpX[i] = (int16_t)toPx(pts[i].x, r->scale_, r->offx_);
+        gTmpY[i] = (int16_t)toPx(pts[i].y, r->scale_, r->offy_);
       }
       for (int i = 0; i + 1 < m; i++)
         drawLine(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX[i], gTmpY[i], gTmpX[i + 1], gTmpY[i + 1], cur.color, cur.radius);
       return;
     }
-    // Accumulates the polygon ring into the feature buffer (filled later together, including holes)
     if (gPolyR < POLY_MAXRINGS && gPolyN + n <= POLY_MAXPTS) {
       gRingStart[gPolyR++] = gPolyN;
       for (int i = 0; i < n; i++) {
-        gPx[gPolyN] = (int16_t)(toPx(pts[i].x, r->scale_, r->offx_));
-        gPy[gPolyN] = (int16_t)(toPx(pts[i].y, r->scale_, r->offy_));
+        gPx[gPolyN] = (int16_t)toPx(pts[i].x, r->scale_, r->offx_);
+        gPy[gPolyN] = (int16_t)toPx(pts[i].y, r->scale_, r->offy_);
         gPolyN++;
       }
-    } else {                                     // overflow: fill just this ring standalone (holes get broken but it won't crash)
+    } else {
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
       for (int i = 0; i < m; i++) {
-        gTmpX[i] = toPx(pts[i].x, r->scale_, r->offx_);
-        gTmpY[i] = toPx(pts[i].y, r->scale_, r->offy_);
+        gTmpX[i] = (int16_t)toPx(pts[i].x, r->scale_, r->offx_);
+        gTmpY[i] = (int16_t)toPx(pts[i].y, r->scale_, r->offy_);
       }
       fillRing(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX, gTmpY, m, cur.color);
     }
   }
 };
 
-void VtRender::renderLayers(ByteSource &src, const char *const *layerNames, int n) {
+void VtRender::renderLayers(ByteSource &src, const char *const *layerNames, int n,
+                            const vtile::LayerIndex *idx) {
   if (n <= 0) return;
   if (!prio_) {
     // Correct but not faster: without a plane, arrival order would decide overlap
@@ -292,7 +404,8 @@ void VtRender::renderLayers(ByteSource &src, const char *const *layerNames, int 
   sink.layer = layerNames[0];
   sink.cur = {vtRgb(0xCC, 0xCC, 0xCC), false, 0};
   gPolyN = 0; gPolyR = 0;
-  vtile::walk(src, sink);
+  if (idx) vtile::walkIndexed(src, *idx, sink);
+  else     vtile::walk(src, sink);
   sink.flushFill();
 }
 
@@ -301,7 +414,7 @@ void VtRender::renderLayer(ByteSource &src, const char *layerName) {
   sink.r = this;
   sink.layer = layerName;
   sink.cur = {vtRgb(0xCC, 0xCC, 0xCC), false, 0};
-  gPolyN = 0; gPolyR = 0;                         // clear the buffer at the start of a layer
+  gPolyN = 0; gPolyR = 0;
   vtile::walk(src, sink);
-  sink.flushFill();                               // safety net for paths where endLayer never gets called
+  sink.flushFill();
 }

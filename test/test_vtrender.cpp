@@ -1,6 +1,7 @@
 // An end-to-end render of `src/vtrender.cpp`. Paints a real tile into a 240x135 RGB565 buffer,
 // dumps it to a PNG, and locks down regressions via visual inspection + CRC. Tiles live under test/tiles/ (SKIP if absent).
 #include "../src/vtrender.h"
+#include "../src/vtile.h"
 #include "../src/byte_source.h"
 
 #include <stdint.h>
@@ -310,8 +311,24 @@ int main() {
              fbP[15 * SW + 15], fbP[0], prio[15 * SW + 15]);
       singlePassBad = 1;
     }
+
+    // 4) Indexed renderLayers produces bit-exact output
+    uint16_t fbIdx[SW * SH];
+    uint8_t prioIdx[SW * SH];
+    memset(prioIdx, 0, sizeof(prioIdx));
+    VtRender rIdx(fbIdx, SW, SH, 64);
+    rIdx.setPriorityPlane(prioIdx);
+    rIdx.clear(bg);
+    MemSource ms4((const uint8_t *)syn.data(), syn.size());
+    vtile::LayerIndex lidx;
+    vtile::indexLayers(ms4, lidx);
+    rIdx.renderLayers(ms4, order, 2, &lidx);
+    if (memcmp(fbP, fbIdx, sizeof(fbP)) != 0 || memcmp(prio, prioIdx, sizeof(prio)) != 0) {
+      printf("  NG indexed renderLayers differs from non-indexed\n");
+      singlePassBad = 1;
+    }
     if (!singlePassBad)
-      printf("  [info] synthetic edge cases (hole, swap, clip, priority) passed\n");
+      printf("  [info] synthetic edge cases (hole, swap, clip, priority, indexed) passed\n");
   }
 
   const bool good = real && !singlePassBad;

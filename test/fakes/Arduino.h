@@ -185,6 +185,7 @@ class HardwareSerial : public Stream {
 #define MALLOC_CAP_8BIT 0
 namespace fake { inline uint32_t largestBlock = 69000; }
 inline size_t heap_caps_get_largest_free_block(int) { return fake::largestBlock; }
+inline unsigned uxTaskGetStackHighWaterMark(void *) { return 8192; }   // the host cannot measure the board's stack
 // Only what goes through heap_caps_* is metered; tlsHeap is what is left of it.
 #define MALLOC_CAP_INTERNAL 0
 namespace fake { inline long tlsHeap = 1 << 30; }

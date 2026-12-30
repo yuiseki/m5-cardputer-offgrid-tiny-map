@@ -270,6 +270,43 @@ int main() {
     EdgeSink emptySink;
     MemSource emptySrc(nullptr, 0);
     ok("empty tile walk ok", vtile::walk(emptySrc, emptySink) && emptySink.feats == 0);
+
+    // LayerIndex + walkIndexed matches plain walk, and >256 values fallback works.
+    vtile::LayerIndex lidx;
+    vtile::indexLayers(s, lidx);
+    ok("indexLayers complete", lidx.complete && lidx.n == 1 && !strcmp(lidx.spans[0].name, "edge"));
+    EdgeSink idxSink;
+    ok("walkIndexed ok", vtile::walkIndexed(s, lidx, idxSink) && idxSink.feats == 1 &&
+                         idxSink.strOk && idxSink.uintVal == 42 && idxSink.sintVal == -7);
+
+    // >256 values exercises SmallReader fallback past inline cache.
+    std::string bigLyr;
+    pbBytes(bigLyr, 1, "many");
+    std::string bigTags;
+    pbVarint(bigTags, 0); pbVarint(bigTags, 299);
+    std::string bigFeat;
+    pbBytes(bigFeat, 2, bigTags);
+    pbKey(bigFeat, 3, 0); pbVarint(bigFeat, 1);
+    std::string ptG; pbVarint(ptG, cmdInt(1, 1)); pbVarint(ptG, pbZig(1)); pbVarint(ptG, pbZig(2));
+    pbBytes(bigFeat, 4, ptG);
+    pbBytes(bigLyr, 2, bigFeat);
+    pbBytes(bigLyr, 3, "k");
+    for (int i = 0; i < 300; ++i) {
+      std::string vv; pbBytes(vv, 1, i == 299 ? "tail_val" : "x");
+      pbBytes(bigLyr, 4, vv);
+    }
+    std::string bigTile; pbBytes(bigTile, 3, bigLyr);
+    struct FallbackSink : vtile::Sink {
+      bool hit = false;
+      bool wantTags() override { return true; }
+      void feature(vtile::GeomType, const vtile::Tags &tags) override {
+        char b[16];
+        hit = tags.str("k", b, sizeof(b)) && !strcmp(b, "tail_val");
+      }
+      void part(const vtile::Pt *, int, vtile::GeomType, bool) override {}
+    } fbSink;
+    MemSource bigSrc((const uint8_t *)bigTile.data(), bigTile.size());
+    ok("fallback >256 values", vtile::walk(bigSrc, fbSink) && fbSink.hit);
   }
 
   printf("%s  %d checks, %d failures\n", fails ? "FAIL" : "PASS", checks, fails);

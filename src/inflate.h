@@ -8,6 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace inf {
 
@@ -30,17 +31,33 @@ bool reserveWindow();              // true once the window is held
 uint8_t *acquireWindow();          // the window, or nullptr if it is in use
 void releaseWindow(uint8_t *w);    // give it back (ignores a pointer we do not own)
 
-// Input: returns the next byte. -1 when exhausted
+// Input: returns the next byte. -1 when exhausted.
+// Optional bulk read hook avoids per-byte virtual dispatch on stored blocks.
 struct Input {
   virtual ~Input() {}
   virtual int get() = 0;
+  virtual size_t readBuf(uint8_t *dst, size_t maxN) {
+    for (size_t i = 0; i < maxN; ++i) {
+      const int c = get();
+      if (c < 0) return i;
+      dst[i] = (uint8_t)c;
+    }
+    return maxN;
+  }
 };
 
-// Output: write 1 byte / copy via a back-reference. DEFLATE distances are at most 32768,
-// so implementations must retain at least the most recent 32768 bytes
+// Output: write 1 byte / bulk bytes / copy via a back-reference.
+// DEFLATE distances are at most 32768, so implementations must retain at least
+// the most recent 32768 bytes.
 struct Output {
   virtual ~Output() {}
   virtual bool put(uint8_t b) = 0;
+  virtual bool write(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      if (!put(p[i])) return false;
+    }
+    return true;
+  }
   virtual bool copy(unsigned dist, unsigned len) = 0;
   virtual long total() const = 0;
 };
@@ -50,6 +67,13 @@ struct MemInput : Input {
   const uint8_t *p; size_t n, i = 0;
   MemInput(const uint8_t *d, size_t len) : p(d), n(len) {}
   int get() override { return i < n ? p[i++] : -1; }
+  size_t readBuf(uint8_t *dst, size_t maxN) override {
+    if (i >= n) return 0;
+    const size_t k = (n - i < maxN) ? (n - i) : maxN;
+    memcpy(dst, p + i, k);
+    i += k;
+    return k;
+  }
 };
 
 // Memory output (for directories. Accumulates into dst. Back-references read from dst itself)
@@ -57,9 +81,26 @@ struct MemOutput : Output {
   uint8_t *dst; size_t cap, n = 0;
   MemOutput(uint8_t *d, size_t c) : dst(d), cap(c) {}
   bool put(uint8_t b) override { if (n >= cap) return false; dst[n++] = b; return true; }
+  bool write(const uint8_t *p, size_t len) override {
+    if (len > cap - n) return false;
+    if (len) memcpy(dst + n, p, len);
+    n += len;
+    return true;
+  }
   bool copy(unsigned dist, unsigned len) override {
-    if (dist > n) return false;
-    for (unsigned k = 0; k < len; k++) { if (n >= cap) return false; dst[n] = dst[n - dist]; n++; }
+    if (dist == 0 || dist > n || len > cap - n) return false;
+    if (dist >= len) {
+      memcpy(dst + n, dst + n - dist, len);
+      n += len;
+    } else if (dist == 1) {
+      memset(dst + n, dst[n - 1], len);
+      n += len;
+    } else {
+      uint8_t *d = dst + n;
+      const uint8_t *s = d - dist;
+      for (unsigned k = 0; k < len; k++) d[k] = s[k];
+      n += len;
+    }
     return true;
   }
   long total() const override { return (long)n; }

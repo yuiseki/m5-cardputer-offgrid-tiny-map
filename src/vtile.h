@@ -41,6 +41,13 @@ struct Tags {
   const int *pairs = nullptr;       // the feature's tag pairs [k0,v0,k1,v1,...]
   int nPairs = 0;                   // number of pairs
 
+  // Optional inline cache populated during the single metadata pass so feature
+  // tag lookups (e.g. "class", "rank", "maritime") do zero backward SD seeks.
+  const uint8_t *cacheKind = nullptr;
+  const long *cacheVal = nullptr;   // CK_NUM: integer; CK_STR: (poolOff << 8) | len
+  const char *strPool = nullptr;
+  int nCached = 0;
+
   int keyIndex(const char *key) const;
   int valIndexOf(const char *key) const;      // index of the key's value. -1 if absent
   bool str(const char *key, char *out, size_t cap) const;  // string value. False if absent
@@ -71,5 +78,25 @@ struct Sink {
 
 // Walks the tile. True once fully read. Never crashes on a corrupted tile (stops wherever it can still read)
 bool walk(ByteSource &src, Sink &sink);
+
+// Pre-scanned table of layer byte ranges inside a tile so multi-strip rendering
+// and label extraction can jump straight to wanted layers with zero SD reads on skipped ones.
+struct LayerSpan {
+  char name[32];
+  size_t lbeg;
+  size_t lend;
+  size_t afterName;
+  bool sawBodyBeforeName;
+};
+
+struct LayerIndex {
+  static const int MAX_LAYERS = 32;
+  LayerSpan spans[MAX_LAYERS];
+  int n = 0;
+  bool complete = false;
+};
+
+void indexLayers(ByteSource &src, LayerIndex &out);
+bool walkIndexed(ByteSource &src, const LayerIndex &idx, Sink &sink);
 
 }  // namespace vtile

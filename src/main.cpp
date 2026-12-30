@@ -533,34 +533,62 @@ static void drawWigleMarker() {
 }
 
 // ---- Vector map (SD's /map.pmtiles, off-grid) --------------------------------
-// **Cache decompressed tiles on SD.** Inflate is heavy (~5s), so only do it once.
+static const char *const kVtPaintOrder[] = {
+    "landcover", "landuse",  "park",           "water",
+    "waterway",  "building", "transportation", "boundary",
+};
+static const int kVtPaintOrderN = (int)(sizeof(kVtPaintOrder) / sizeof(kVtPaintOrder[0]));
+
+// Keeps /map.pmtiles and its parsed header + 1-leaf hint open across all tiles
+// touched during one frame, then closes cleanly on scope exit.
+struct MapArchiveSession {
+  SdSource pm;
+  pmt::Archive arc{pm};
+  bool tried = false;
+  bool ok = false;
+
+  bool ensureOpen() {
+    if (tried) return ok;
+    tried = true;
+    if (!pm.open("/map.pmtiles")) return false;
+    if (!arc.open()) { pm.close(); return false; }
+    ok = true;
+    return true;
+  }
+  ~MapArchiveSession() {
+    if (ok) pm.close();
+  }
+};
+
+// **Cache decompressed tiles on SD.**
 // Raw MVT is stored at /vtcache/<z>/<x>/<y>.pbf. Return value: whether that tile is available
-static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, size_t n2) {
+static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, size_t n2,
+                             MapArchiveSession *sess = nullptr) {
   snprintf(outPath, n2, "/vtcache/%u/%u/%u.pbf", z, x, y);
   if (SD.exists(outPath)) return true;                   // Already exists
   // Unpack under a temp name and rename, so a tile cut short by a full card or a
   // power loss is never taken for a finished one on the next boot
   char tmpPath[44];
   snprintf(tmpPath, sizeof(tmpPath), "%st", outPath);
-  // locate in /map.pmtiles -> stream-decompress
-  SdSource pm;
-  if (!pm.open("/map.pmtiles")) return false;
-  pmt::Archive arc(pm);                          // The directory is stream-decompressed via findEntry
-  if (!arc.open()) { pm.close(); return false; }
+
+  MapArchiveSession localSess;
+  MapArchiveSession &s = sess ? *sess : localSess;
+  if (!s.ensureOpen()) return false;
+
   uint64_t off; uint32_t len;
-  if (!arc.locate(z, x, y, off, len)) { pm.close(); return false; }
+  if (!s.arc.locate(z, x, y, off, len)) return false;
   char dir[40];
   snprintf(dir, sizeof(dir), "/vtcache"); SD.mkdir(dir);
   snprintf(dir, sizeof(dir), "/vtcache/%u", z); SD.mkdir(dir);
   snprintf(dir, sizeof(dir), "/vtcache/%u/%u", z, x); SD.mkdir(dir);
   File tmp = SD.open(tmpPath, FILE_WRITE);
-  if (!tmp) { pm.close(); return false; }
-  SdRangeInput tin(pm.ch, off, len);
+  if (!tmp) return false;
+  SdRangeInput tin(s.pm.ch, off, len);
   SdRingOutput tout(tmp);
-  if (!tout.ok) { tmp.close(); pm.close(); SD.remove(tmpPath); return false; }   // Couldn't get the window
+  if (!tout.ok) { tmp.close(); SD.remove(tmpPath); return false; }   // Couldn't get the window
   const long raw = inf::gunzip(tin, tout);
   const bool wrote = tout.flush();
-  tmp.close(); pm.close();
+  tmp.close();
   if (raw < 0 || !wrote || !SD.rename(tmpPath, outPath)) { SD.remove(tmpPath); return false; }
   return true;
 }
@@ -666,48 +694,53 @@ static const int VT_RASTER = 176;
 static bool gVtLowMem = false;
 static const uint32_t VT_RING_MIN = 16000;        // Lower bound below which generation is abandoned (minimum strip + margin)
 
-// Generate the tile's raster (.r2) if it doesn't exist. Returns true if present.
-static bool ensureTileRaster(int z, int x, int y) {
-  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.r2", z, x, y);
-  const size_t want = (size_t)VT_RASTER * VT_RASTER * 2;
-  if (SD.exists(rp)) {                             // Already generated? Use it if the size matches
-    File chk = SD.open(rp, FILE_READ);
-    const bool good = chk && ((size_t)chk.size() == want);
-    if (chk) chk.close();
-    if (good) return true;
-    SD.remove(rp);                                 // Old resolution -> regenerate
-  }
-  char pbf[40];
-  if (!vtileCacheEnsure((uint8_t)z, (uint32_t)x, (uint32_t)y, pbf, sizeof(pbf))) return false;
+// Bake labels for the current language directly from an already-open PBF + LayerIndex.
+static bool bakeLabelsFromSource(ByteSource &src, const vtile::LayerIndex *lidx,
+                                 int z, int x, int y, const char *lp) {
+  char tp[56];
+  snprintf(tp, sizeof(tp), "%s.tmp", lp);
+  File lf = SD.open(tp, FILE_WRITE);
+  if (!lf) return false;
+  LabelFileSink s; s.f = &lf; s.pendHas = false; s.ok = true;
+  if (lidx) vtile::walkIndexed(src, *lidx, s);
+  else      vtile::walk(src, s);
+  lf.close();
+  if (!s.ok || !SD.rename(tp, lp)) { SD.remove(tp); return false; }
+  (void)z; (void)x; (void)y;
+  return true;
+}
 
-  // **Decide the strip height based on free memory.** If the full 176x176 (~62KB) is available, do it in one strip (fast);
-  // if fragmented, split into several (only cutting the memory needed, keeping quality at 176px). Right after `:wigle`, etc.,
-  // lets generation succeed even with a 40KB maxblock. blit is a row stream, so this doesn't affect it.
-  // The shared inflate window is free again by now -- the pbf finished
-  // decompressing above -- and 32 KiB is 93 rows of raster, so borrow it
-  // rather than asking a heap that no longer has a block this size. Reserving
-  // the window took the largest free block from 31,732 to 13,812 bytes, which
-  // is below VT_RING_MIN; without this, fixing the lookup would have traded a
-  // blank screen for a "low mem" one.
-  const size_t fullNb = (size_t)VT_RASTER * VT_RASTER * 2;
+// Draw the tile's raster (.r2) and its labels from the unpacked pbf, and return the open raster.
+// Never inlined: its LayerIndex is 1.5 KB, and the caller's frame is also live while
+// vtileCacheEnsure() inflates, the deepest call in the firmware (watch `stack=` in [stat]).
+static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const char *rp, const char *pbf) {
+  // Borrow the shared 32 KiB window and split each row into 2B colour + 1B priority plane
+  // (528 B/row -> 62 rows/strip = 3 single-pass strips instead of 2 x 8 = 16 passes!).
+  // The window is free again by now -- the pbf finished decompressing before this --
+  // and the heap no longer has a block this size to ask for (13,812 bytes, measured
+  // 2026-10-01, which is below VT_RING_MIN).
+  const size_t rowCost = (size_t)VT_RASTER * 3;
+  const size_t fullCost = rowCost * VT_RASTER;
   uint8_t *shared = inf::acquireWindow();
+  uint8_t *allocMem = nullptr;
   int stripH = VT_RASTER;
-  uint16_t *rb = nullptr;
   if (shared) {
-    stripH = (int)(32768 / (VT_RASTER * 2));                     // 93 rows
+    stripH = (int)(32768 / rowCost);             // 62 rows
     if (stripH > VT_RASTER) stripH = VT_RASTER;
-    rb = (uint16_t *)shared;
   } else {
     const size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    if (fullNb + 8192 > big) {
-      if (big < VT_RING_MIN) { gVtLowMem = true; return false; }   // Truly not enough
-      stripH = (int)((big - 8000) / (VT_RASTER * 2));
+    if (fullCost + 8192 > big) {
+      if (big < VT_RING_MIN) { gVtLowMem = true; return File(); }
+      stripH = (int)((big - 8000) / rowCost);
       if (stripH < 8) stripH = 8;
       if (stripH > VT_RASTER) stripH = VT_RASTER;
     }
-    rb = (uint16_t *)malloc((size_t)VT_RASTER * stripH * 2);
+    allocMem = (uint8_t *)malloc(rowCost * (size_t)stripH);
   }
-  if (!rb) { gVtLowMem = true; return false; }
+  uint8_t *mem = shared ? shared : allocMem;
+  if (!mem) { gVtLowMem = true; return File(); }
+  uint16_t *rb = (uint16_t *)mem;
+  uint8_t *prio = mem + (size_t)VT_RASTER * (size_t)stripH * 2;
 
   // Write to a temp name and rename, so a raster truncated mid-write is never mistaken for "already generated"
   char tp[52]; snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.r2t", z, x, y);
@@ -717,126 +750,230 @@ static bool ensureTileRaster(int z, int x, int y) {
   if (ok) {
     SdSource src;
     const bool haveSrc = src.open(pbf);
-    for (int s0 = 0; s0 < VT_RASTER && ok; s0 += stripH) {   // Draw and write strip by strip, top to bottom
+    vtile::LayerIndex lidx;
+    if (haveSrc) vtile::indexLayers(src, lidx);
+    for (int s0 = 0; s0 < VT_RASTER && ok; s0 += stripH) {
       const int h = (s0 + stripH <= VT_RASTER) ? stripH : (VT_RASTER - s0);
+      memset(prio, 0, (size_t)VT_RASTER * (size_t)h);
       VtRender r(rb, VT_RASTER, h);
       r.setZoom(z);
-      r.setSwap(false);                           // Logical RGB565 (easier to interpolate)
-      r.setView(0, -s0, VT_RASTER);               // Strip s0 lands at buffer row 0 (clipped outside)
+      r.setSwap(false);
+      r.setPriorityPlane(prio);
+      r.setView(0, -s0, VT_RASTER);
       r.clear(VtRender::background());
       if (haveSrc) {
-        r.renderLayer(src, "landcover"); r.renderLayer(src, "landuse");
-        r.renderLayer(src, "park");      r.renderLayer(src, "water");
-        r.renderLayer(src, "waterway");  r.renderLayer(src, "building");
-        r.renderLayer(src, "transportation"); r.renderLayer(src, "boundary");
+        r.renderLayers(src, kVtPaintOrder, kVtPaintOrderN, &lidx);
       }
-      const size_t snb = (size_t)VT_RASTER * h * 2;
+      const size_t snb = (size_t)VT_RASTER * (size_t)h * 2;
       ok = (f.write((uint8_t *)rb, snb) == snb);
     }
-    if (haveSrc) src.close();
     f.close();
+    // Bake current language's labels while the PBF and its LayerIndex are already hot!
+    if (ok && haveSrc) {
+      char lp[52];
+      snprintf(lp, sizeof(lp), "/vtcache/%d/%d/%d.%s.lbl", z, x, y, gLang);
+      if (!SD.exists(lp)) bakeLabelsFromSource(src, &lidx, z, x, y, lp);
+    }
+    if (haveSrc) src.close();
   }
-  if (shared) inf::releaseWindow(shared); else free(rb);
-  if (!ok) { SD.remove(tp); return false; }
-  SD.remove(rp); SD.rename(tp, rp);
+  if (shared) inf::releaseWindow(shared); else free(allocMem);
+  if (!ok) { SD.remove(tp); return File(); }
+  SD.remove(rp);
+  if (!SD.rename(tp, rp)) { SD.remove(tp); return File(); }
   snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.565", z, x, y);
-  SD.remove(tp);                                 // The first version's raster: 62 KB that nothing reads now
+  SD.remove(tp);                                 // Legacy v0.1 raster cleanup
   snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.lbl", z, x, y);
-  SD.remove(tp);                                 // Its labels: Japanese only
-  return true;
+  SD.remove(tp);                                 // Legacy Japanese-only label cleanup
+  return SD.open(rp, FILE_READ);
 }
 
-// Bake the labels in the current language if they are not there: 14/14552/6451.en.lbl.
-// One file per language, so switching back costs nothing
-static bool ensureTileLabels(int z, int x, int y, char *lp, size_t n) {
-  snprintf(lp, n, "/vtcache/%d/%d/%d.%s.lbl", z, x, y, gLang);
-  if (SD.exists(lp)) return true;
-  char pbf[40], tp[56];
-  if (!vtileCacheEnsure((uint8_t)z, (uint32_t)x, (uint32_t)y, pbf, sizeof(pbf))) return false;
-  snprintf(tp, sizeof(tp), "%s.tmp", lp);        // renamed when complete, like the raster
-  SdSource src;
-  if (!src.open(pbf)) return false;
-  File f = SD.open(tp, FILE_WRITE);
-  if (!f) { src.close(); return false; }
-  LabelFileSink s; s.f = &f; s.pendHas = false; s.ok = true;
-  vtile::walk(src, s);
-  src.close(); f.close();
-  if (!s.ok || !SD.rename(tp, lp)) { SD.remove(tp); return false; }
-  return true;
-}
-
-// Read .r2 (logical RGB565) and blit it, upscaled with **bilinear interpolation**, into screen range [ox,ox+pxPerTile).
-// **Rather than malloc-ing the full 62KB, only the 2 required rows are read from SD** (a full read fails under
-// fragmentation, e.g. causing "only labels get drawn" right after `:wigle`; a row stream can always draw).
-// Interpolation splits R5/G6/B5 and blends with 8-bit fractional weights, then byte-swaps into the frame.
-static void blitTileRaster(uint16_t *fb, int z, int x, int y, int ox, int oy, int pxPerTile) {
+// Open the cached .r2 raster if valid, or bake it (single-pass per strip with priority plane
+// + simultaneous label bake from the same open PBF) and return the open read File.
+static File openOrBakeTileRaster(int z, int x, int y, MapArchiveSession *sess = nullptr) {
   char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.r2", z, x, y);
-  File f = SD.open(rp, FILE_READ);
-  if (!f) return;
-  static uint16_t rowA[VT_RASTER], rowB[VT_RASTER];   // Two source rows (no malloc)
-  uint16_t *bufA = rowA, *bufB = rowB;                 // rowA=idxA, rowB=idxB
-  int idxA = -1, idxB = -1;
-  auto readRow = [&](int ridx, uint16_t *dst) {
-    f.seek((size_t)ridx * VT_RASTER * 2);
-    f.read((uint8_t *)dst, (size_t)VT_RASTER * 2);
-  };
+  const size_t want = (size_t)VT_RASTER * VT_RASTER * 2;
   {
-    int y0 = oy < 0 ? 0 : oy, y1 = oy + pxPerTile; if (y1 > VH) y1 = VH;
-    int x0 = ox < 0 ? 0 : ox, x1 = ox + pxPerTile; if (x1 > VW) x1 = VW;
-    // Holds (xx-ox)*VT_RASTER/pxPerTile with 8-bit fraction (rfx8 = actual coordinate*256)
-    for (int yy = y0; yy < y1; yy++) {
-      int rfy8 = (int)((int64_t)(yy - oy) * (VT_RASTER << 8) / pxPerTile);   // 64 bits: deep overzoom
-      int ry0 = (int)(rfy8 >> 8), fy = (int)(rfy8 & 0xFF);
-      if (ry0 < 0) { ry0 = 0; fy = 0; }
-      int ry1 = ry0 + 1; if (ry1 >= VT_RASTER) { ry1 = VT_RASTER - 1; if (ry0 >= VT_RASTER) ry0 = VT_RASTER - 1; }
-      // Prepare source rows ry0->bufA, ry1->bufB (skip re-reading a row that's already loaded)
-      if (idxA != ry0) {
-        if (idxB == ry0) { uint16_t *t = bufA; bufA = bufB; bufB = t; int ti = idxA; idxA = idxB; idxB = ti; }
-        else { readRow(ry0, bufA); idxA = ry0; }
-      }
-      if (idxB != ry1) { readRow(ry1, bufB); idxB = ry1; }
-      const uint16_t *r0 = bufA;
-      const uint16_t *r1 = bufB;
-      uint16_t *dr = fb + (size_t)yy * VW;
-      for (int xx = x0; xx < x1; xx++) {
-        int rfx8 = (int)((int64_t)(xx - ox) * (VT_RASTER << 8) / pxPerTile);
-        int rx0 = (int)(rfx8 >> 8), fx = (int)(rfx8 & 0xFF);
-        if (rx0 < 0) { rx0 = 0; fx = 0; }
-        int rx1 = rx0 + 1; if (rx1 >= VT_RASTER) { rx1 = VT_RASTER - 1; if (rx0 >= VT_RASTER) rx0 = VT_RASTER - 1; }
-        const uint16_t c00 = r0[rx0], c10 = r0[rx1], c01 = r1[rx0], c11 = r1[rx1];
-        const int w00 = (256 - fx) * (256 - fy), w10 = fx * (256 - fy);
-        const int w01 = (256 - fx) * fy,         w11 = fx * fy;   // Sum = 65536
-        const int R = (((c00 >> 11) & 31) * w00 + ((c10 >> 11) & 31) * w10 +
-                       ((c01 >> 11) & 31) * w01 + ((c11 >> 11) & 31) * w11) >> 16;
-        const int G = (((c00 >> 5) & 63) * w00 + ((c10 >> 5) & 63) * w10 +
-                       ((c01 >> 5) & 63) * w01 + ((c11 >> 5) & 63) * w11) >> 16;
-        const int B = ((c00 & 31) * w00 + (c10 & 31) * w10 +
-                       (c01 & 31) * w01 + (c11 & 31) * w11) >> 16;
-        const uint16_t c = (uint16_t)((R << 11) | (G << 5) | B);
-        dr[xx] = (uint16_t)((c << 8) | (c >> 8));    // The frame holds byte-swapped pixels
-      }
+    File chk = SD.open(rp, FILE_READ);
+    if (chk) {
+      if ((size_t)chk.size() == want) return chk;
+      chk.close();
+      SD.remove(rp);                             // Old resolution -> regenerate
     }
   }
-  f.close();
+  char pbf[40];
+  if (!vtileCacheEnsure((uint8_t)z, (uint32_t)x, (uint32_t)y, pbf, sizeof(pbf), sess)) return File();
+  return bakeTileRaster(z, x, y, rp, pbf);
 }
 
-// Read .lbl, convert tile coordinates to screen coordinates, and push into gLabels (on-screen only)
-static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
+// Bake the labels in the current language if they are not there (e.g. after `:lang`).
+static __attribute__((noinline)) bool bakeTileLabels(int z, int x, int y, const char *lp, const char *pbf) {
+  SdSource src;
+  if (!src.open(pbf)) return false;
+  vtile::LayerIndex lidx;
+  vtile::indexLayers(src, lidx);
+  const bool ok = bakeLabelsFromSource(src, &lidx, z, x, y, lp);
+  src.close();
+  return ok;
+}
+
+static bool ensureTileLabels(int z, int x, int y, const char *lp, MapArchiveSession *sess = nullptr) {
+  char pbf[40];
+  if (!vtileCacheEnsure((uint8_t)z, (uint32_t)x, (uint32_t)y, pbf, sizeof(pbf), sess)) return false;
+  return bakeTileLabels(z, x, y, lp, pbf);
+}
+
+// Read an open .r2 File (logical RGB565) and blit it, upscaled with bilinear interpolation,
+// into screen range [ox, ox+pxPerTile).
+// Precomputes X coordinates once per tile (zero 64-bit divisions in the pixel loop!), bulk-reads
+// source rows into the shared 32 KiB window (1-2 SD reads instead of 135 seeks), and fast-paths
+// flat 2x2 neighbourhoods with exact mathematical equivalence.
+#if defined(ESP_PLATFORM)
+#pragma GCC push_options
+#pragma GCC optimize("O3")
+#endif
+static void blitTileRasterFile(File &f, uint16_t *fb, int ox, int oy, int pxPerTile) {
+  const int y0 = oy < 0 ? 0 : oy;
+  int y1 = oy + pxPerTile; if (y1 > VH) y1 = VH;
+  const int x0 = ox < 0 ? 0 : ox;
+  int x1 = ox + pxPerTile; if (x1 > VW) x1 = VW;
+  if (y0 >= y1 || x0 >= x1 || pxPerTile <= 0) return;
+
+  // Precompute horizontal source indices & weights for [x0, x1) (max 240 px on Cardputer).
+  uint8_t tabRx0[512], tabRx1[512];
+  uint16_t tabFx[512];
+  const int spanW = (x1 - x0 <= 512) ? (x1 - x0) : 512;
+  const int xEnd = x0 + spanW;
+  for (int i = 0; i < spanW; ++i) {
+    const int xx = x0 + i;
+    const int rfx8 = (int)((int64_t)(xx - ox) * (VT_RASTER << 8) / pxPerTile);
+    int rx0 = rfx8 >> 8, fx = rfx8 & 0xFF;
+    if (rx0 < 0) { rx0 = 0; fx = 0; }
+    int rx1 = rx0 + 1;
+    if (rx1 >= VT_RASTER) { rx1 = VT_RASTER - 1; if (rx0 >= VT_RASTER) rx0 = VT_RASTER - 1; }
+    tabRx0[i] = (uint8_t)rx0;
+    tabRx1[i] = (uint8_t)rx1;
+    tabFx[i] = (uint16_t)fx;
+  }
+
+  // Determine the highest source row needed so we never over-read past what's visible.
+  int rfyLast = (int)((int64_t)(y1 - 1 - oy) * (VT_RASTER << 8) / pxPerTile);
+  int ryMax = (rfyLast >> 8) + 1;
+  if (ryMax < 0) ryMax = 0;
+  if (ryMax >= VT_RASTER) ryMax = VT_RASTER - 1;
+
+  uint8_t *win = inf::acquireWindow();
+  const int winCapRows = (int)(32768 / (VT_RASTER * 2));   // 93 rows
+  int winRow0 = -1, winRows = 0;
+
+  static uint16_t rowA[VT_RASTER], rowB[VT_RASTER];
+  uint16_t *bufA = rowA, *bufB = rowB;
+  int idxA = -1, idxB = -1;
+  int curFileRow = -1;
+  auto readSingleRow = [&](int ridx, uint16_t *dst) {
+    if (curFileRow != ridx) f.seek((size_t)ridx * VT_RASTER * 2);
+    f.read((uint8_t *)dst, (size_t)VT_RASTER * 2);
+    curFileRow = ridx + 1;
+  };
+
+  for (int yy = y0; yy < y1; yy++) {
+    const int rfy8 = (int)((int64_t)(yy - oy) * (VT_RASTER << 8) / pxPerTile);
+    int ry0 = rfy8 >> 8, fy = rfy8 & 0xFF;
+    if (ry0 < 0) { ry0 = 0; fy = 0; }
+    int ry1 = ry0 + 1;
+    if (ry1 >= VT_RASTER) { ry1 = VT_RASTER - 1; if (ry0 >= VT_RASTER) ry0 = VT_RASTER - 1; }
+
+    const uint16_t *r0 = nullptr;
+    const uint16_t *r1 = nullptr;
+    if (win) {
+      if (winRows == 0 || ry0 < winRow0 || ry1 >= winRow0 + winRows) {
+        winRow0 = ry0;
+        winRows = ryMax - winRow0 + 1;
+        if (winRows > winCapRows) winRows = winCapRows;
+        if (curFileRow != winRow0) f.seek((size_t)winRow0 * VT_RASTER * 2);
+        const size_t bytes = (size_t)winRows * VT_RASTER * 2;
+        f.read(win, bytes);
+        curFileRow = winRow0 + winRows;
+      }
+      r0 = (const uint16_t *)win + (size_t)(ry0 - winRow0) * VT_RASTER;
+      r1 = (const uint16_t *)win + (size_t)(ry1 - winRow0) * VT_RASTER;
+    } else {
+      if (idxA != ry0) {
+        if (idxB == ry0) { uint16_t *t = bufA; bufA = bufB; bufB = t; int ti = idxA; idxA = idxB; idxB = ti; }
+        else { readSingleRow(ry0, bufA); idxA = ry0; }
+      }
+      if (idxB != ry1) { readSingleRow(ry1, bufB); idxB = ry1; }
+      r0 = bufA;
+      r1 = bufB;
+    }
+
+    uint16_t *dr = fb + (size_t)yy * VW + x0;
+    const int wy0 = 256 - fy, wy1 = fy;
+    const int n = xEnd - x0;
+    for (int i = 0; i < n; ++i) {
+      const int rx0 = tabRx0[i], rx1 = tabRx1[i];
+      const uint16_t c00 = r0[rx0], c10 = r0[rx1], c01 = r1[rx0], c11 = r1[rx1];
+      if ((c00 == c10) & (c00 == c01) & (c00 == c11)) {
+        dr[i] = (uint16_t)((c00 << 8) | (c00 >> 8));
+        continue;
+      }
+      const int fx = tabFx[i];
+      const int wx0 = 256 - fx;
+      const int w00 = wx0 * wy0, w10 = fx * wy0;
+      const int w01 = wx0 * wy1, w11 = fx * wy1;
+      const int R = (((c00 >> 11) & 31) * w00 + ((c10 >> 11) & 31) * w10 +
+                     ((c01 >> 11) & 31) * w01 + ((c11 >> 11) & 31) * w11) >> 16;
+      const int G = (((c00 >> 5) & 63) * w00 + ((c10 >> 5) & 63) * w10 +
+                     ((c01 >> 5) & 63) * w01 + ((c11 >> 5) & 63) * w11) >> 16;
+      const int B = ((c00 & 31) * w00 + (c10 & 31) * w10 +
+                     (c01 & 31) * w01 + (c11 & 31) * w11) >> 16;
+      const uint16_t c = (uint16_t)((R << 11) | (G << 5) | B);
+      dr[i] = (uint16_t)((c << 8) | (c >> 8));
+    }
+  }
+  if (win) inf::releaseWindow(win);
+}
+#if defined(ESP_PLATFORM)
+#pragma GCC pop_options
+#endif
+
+// Read .lbl in chunks, convert tile coordinates to screen coordinates, and push into gLabels
+static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile,
+                           MapArchiveSession *sess = nullptr) {
   char lp[52];
-  if (!ensureTileLabels(z, x, y, lp, sizeof(lp))) return;
+  snprintf(lp, sizeof(lp), "/vtcache/%d/%d/%d.%s.lbl", z, x, y, gLang);
   File f = SD.open(lp, FILE_READ);
-  if (!f) return;
+  if (!f) {
+    if (!ensureTileLabels(z, x, y, lp, sess)) return;
+    f = SD.open(lp, FILE_READ);
+    if (!f) return;
+  }
   const int maxN = (int)(sizeof(gLabels) / sizeof(gLabels[0]));
-  for (;;) {
-    uint8_t hdr[7];
-    if (f.read(hdr, 7) != 7) break;
+  uint8_t buf[512];
+  size_t bn = 0, bi = 0;
+  auto ensureBytes = [&](size_t need) -> bool {
+    if (bn - bi >= need) return true;
+    const size_t rem = bn - bi;
+    if (rem > 0 && bi > 0) memmove(buf, buf + bi, rem);
+    bi = 0;
+    bn = rem;
+    const int got = f.read(buf + bn, sizeof(buf) - bn);
+    if (got > 0) bn += (size_t)got;
+    return bn >= need;
+  };
+  while (ensureBytes(7)) {
+    const uint8_t *hdr = buf + bi;
     const int16_t rank = (int16_t)(hdr[0] | (hdr[1] << 8));
     const int tx = hdr[2] | (hdr[3] << 8);
     const int ty = hdr[4] | (hdr[5] << 8);
-    int L = hdr[6]; if (L > 44) L = 44;
+    const int rawL = hdr[6];
+    const int L = rawL > 44 ? 44 : rawL;
+    bi += 7;
+    if (!ensureBytes((size_t)rawL)) break;
     char name[48];
-    if (f.read((uint8_t *)name, L) != L) break;
+    memcpy(name, buf + bi, (size_t)L);
     name[L] = 0;
+    bi += (size_t)rawL;
+
     const int sx = ox + (int)((int64_t)tx * pxPerTile / 4096);
     const int sy = oy + (int)((int64_t)ty * pxPerTile / 4096);
     if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) continue;
@@ -856,21 +993,48 @@ static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
 
 // The deepest zoom in /map.pmtiles: 14 for the usual build, less for one cut to a small card
 static int gVectorMaxZoom = -1;                  // -1 = not read yet
-static int vectorMaxZoom() {
+static int vectorMaxZoom(MapArchiveSession *sess = nullptr) {
   if (gVectorMaxZoom < 0) {
-    SdSource pm;
-    if (!pm.open("/map.pmtiles")) return 14;
-    pmt::Archive arc(pm);
-    if (arc.open()) gVectorMaxZoom = arc.header().max_zoom < ZMAX ? arc.header().max_zoom : ZMAX;
-    pm.close();
+    MapArchiveSession localSess;
+    MapArchiveSession &s = sess ? *sess : localSess;
+    if (!s.ensureOpen()) return 14;
+    gVectorMaxZoom = s.arc.header().max_zoom < ZMAX ? s.arc.header().max_zoom : ZMAX;
   }
   return gVectorMaxZoom < 0 ? 14 : gVectorMaxZoom;
 }
 
+// True when every tile intersecting the current viewport already has its .r2 and .lbl cached,
+// allowing pan/zoom inputs to render immediately without a 250 ms debounce or "rendering..." flash.
+static bool vectorViewAllCached() {
+  if (!sdReady || gVectorMaxZoom < 0) return false;
+  const int maxZ = gVectorMaxZoom;
+  const int dataZ = zoom < maxZ ? zoom : maxZ;
+  const int over = zoom - dataZ;
+  const int pxPerTile = 256 << over;
+  auto fdiv = [](int a, int b) { return a >= 0 ? a / b : -(((-a) + b - 1) / b); };
+
+  int32_t cx = geoToZoom(wx18, zoom), cy = geoToZoom(wy18, zoom);
+  const int32_t left = cx - VW / 2, top = cy - mapH() / 2;
+  const int tx0 = fdiv((int)left, pxPerTile), tx1 = fdiv((int)(left + VW - 1), pxPerTile);
+  const int ty0 = fdiv((int)top, pxPerTile), ty1 = fdiv((int)(top + mapH() - 1), pxPerTile);
+  const int32_t nt = (int32_t)1 << dataZ;
+  for (int ty = ty0; ty <= ty1; ty++) {
+    if (ty < 0 || ty >= nt) continue;
+    for (int tx = tx0; tx <= tx1; tx++) {
+      const int wx = (int)(((tx % nt) + nt) % nt);
+      char p[52];
+      snprintf(p, sizeof(p), "/vtcache/%d/%d/%d.r2", dataZ, wx, ty);
+      if (!SD.exists(p)) return false;
+      snprintf(p, sizeof(p), "/vtcache/%d/%d/%d.%s.lbl", dataZ, wx, ty, gLang);
+      if (!SD.exists(p)) return false;
+    }
+  }
+  return true;
+}
+
 static void renderVectorView() {
-  // **Follows the current zoom**, as far as the archive goes. Closer in, its last
-  // zoom is upscaled (overzoom).
-  const int maxZ = vectorMaxZoom();
+  MapArchiveSession sess;
+  const int maxZ = vectorMaxZoom(&sess);
   const int dataZ = zoom < maxZ ? zoom : maxZ;
   const int over = zoom - dataZ;                 // >=0. Overzoom level
   const int pxPerTile = 256 << over;             // On-screen px per tile at the display zoom
@@ -892,11 +1056,13 @@ static void renderVectorView() {
     if (ty < 0 || ty >= nt) continue;
     for (int tx = tx0; tx <= tx1; tx++) {
       const int32_t wx = ((tx % nt) + nt) % nt;      // Longitude wraps around
-      if (!ensureTileRaster(dataZ, (int)wx, ty)) continue;   // Only heavy the first time
+      File rf = openOrBakeTileRaster(dataZ, (int)wx, ty, &sess);
+      if (!rf) continue;
       const int ox = tx * pxPerTile - (int)left;
       const int oy = ty * pxPerTile - (int)top + mapTop();
-      blitTileRaster(fb, dataZ, (int)wx, ty, ox, oy, pxPerTile);   // After that, it's just a blit
-      loadTileLabels(dataZ, (int)wx, ty, ox, oy, pxPerTile);
+      blitTileRasterFile(rf, fb, ox, oy, pxPerTile);
+      rf.close();
+      loadTileLabels(dataZ, (int)wx, ty, ox, oy, pxPerTile, &sess);
     }
   }
   placeAndDrawLabels();                          // Place and draw all tiles' labels together, in rank order
@@ -1881,7 +2047,8 @@ static void consoleVt(const char *cmd) {
                 (unsigned)b0, (unsigned)b1, (int)(b1 - b0));
 }
 
-static void consolePmt(const char *cmd) {
+// Not inlined, or handleCommand() would carry its buffers under every other command
+static __attribute__((noinline)) void consolePmt(const char *cmd) {
   // **Off-grid rendering.** Looks up (z,x,y) from SD's /map.pmtiles and draws it. No network needed
   if (!sdReady) { Serial.println("ok pmt: needs SD"); return; }
   int z, x, y;
@@ -1924,16 +2091,16 @@ static void consolePmt(const char *cmd) {
   if (!rawsrc.open("/vt/_tmp.pbf")) { Serial.println("ok pmt: reopen failed"); return; }
   uint16_t *fb = (uint16_t *)frame.getBuffer();
   VtRender r(fb, VW, VH);
+  r.setZoom(z);
   r.setSwap(true);
   r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
-  r.renderLayer(rawsrc, "landcover");
-  r.renderLayer(rawsrc, "landuse");
-  r.renderLayer(rawsrc, "park");
-  r.renderLayer(rawsrc, "water");
-  r.renderLayer(rawsrc, "waterway");
-  r.renderLayer(rawsrc, "building");
-  r.renderLayer(rawsrc, "transportation");
-  r.renderLayer(rawsrc, "boundary");
+  uint8_t *prio = ((size_t)VW * (size_t)VH <= 32768) ? inf::acquireWindow() : nullptr;
+  if (prio) {
+    memset(prio, 0, (size_t)VW * (size_t)VH);
+    r.setPriorityPlane(prio);
+  }
+  r.renderLayers(rawsrc, kVtPaintOrder, kVtPaintOrderN);
+  if (prio) inf::releaseWindow(prio);
   const uint32_t t_draw = millis() - t0 - t_inf;
   frame.pushSprite(0, 0);
   rawsrc.close();
@@ -1943,7 +2110,7 @@ static void consolePmt(const char *cmd) {
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
-static void consoleVtRender(const char *cmd) {
+static __attribute__((noinline)) void consoleVtRender(const char *cmd) {
   // **Full end-to-end draw.** Paints an SD tile onto the frame sprite and out to the LCD. Can be captured with esprec
   if (!sdReady) { Serial.println("ok vtrender: needs SD"); return; }
   SdSource src;
@@ -1955,14 +2122,13 @@ static void consoleVtRender(const char *cmd) {
   const uint32_t t0 = millis();
   r.setSwap(true);
   r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
-  r.renderLayer(src, "landcover");
-  r.renderLayer(src, "landuse");
-  r.renderLayer(src, "park");
-  r.renderLayer(src, "water");
-  r.renderLayer(src, "waterway");
-  r.renderLayer(src, "building");
-  r.renderLayer(src, "transportation");
-  r.renderLayer(src, "boundary");
+  uint8_t *prio = ((size_t)VW * (size_t)VH <= 32768) ? inf::acquireWindow() : nullptr;
+  if (prio) {
+    memset(prio, 0, (size_t)VW * (size_t)VH);
+    r.setPriorityPlane(prio);
+  }
+  r.renderLayers(src, kVtPaintOrder, kVtPaintOrderN);
+  if (prio) inf::releaseWindow(prio);
   const uint32_t ms = millis() - t0;
   frame.pushSprite(0, 0);
   src.close();
@@ -2482,8 +2648,11 @@ void loop() {
       else if (uiMode != UI_MAP) { wifiUiEnter(); }
       else sendScreenshot();
     }
-    // **Vector mode rendering is heavy, so show that input was received immediately** (prevents key-mashing)
-    if (vectorMode && dirty && uiMode == UI_MAP) drawVectorPending();
+    if (vectorMode && dirty && uiMode == UI_MAP) {
+      clampWorld();
+      if (!vectorViewAllCached()) drawVectorPending();
+      else lastInputMs -= 250;   // cached hit: render immediately on this loop pass!
+    }
   }
 
   // Nothing is drawn while the backlight is off: a vector render costs one to
@@ -2495,16 +2664,17 @@ void loop() {
     barDirty = false;
   }
   if (dirty && screenSleepAwake(&gScreen)) {
-    // **Vector rendering takes 1-2 seconds,** so redrawing on every pan input would choke on itself.
-    // It draws exactly once, 250ms after input goes quiet (raster is light, so it draws immediately)
+    // **Vector rendering is debounced by 250ms only when uncached tiles need baking.**
+    // When every visible tile is already cached, lastInputMs was rewound above so panning draws at once.
     const bool defer = vectorMode && (millis() - lastInputMs < 250);
     if (!defer) {
       clampWorld();
       const bool wasVector = vectorMode;
+      const uint32_t rt0 = millis();
       render();
       dirty = barDirty = false;
-      // **Discards any keys queued during the long render** (prevents them from all firing at once right after)
-      if (wasVector) { M5Cardputer.update(); lastInputMs = millis(); }
+      // **Discard keys queued during a slow (>200ms) bake**, keeping rapid cached pans responsive
+      if (wasVector && (millis() - rt0 >= 200)) { M5Cardputer.update(); lastInputMs = millis(); }
     }
   }
 
@@ -2532,7 +2702,7 @@ void loop() {
     lastStat = millis();
     Serial.printf("[stat] boots=%u up=%us scr=%d z=%d sd=%d net=%d drawn=%d failed=%d "
                   "fromSd=%d fromNet=%d pwr=%d/%d/%d/%d/%d/%d/%d "
-                  "heap=%u maxblock=%u tileBuf=%u gps=%u/%d/%d/%d "
+                  "heap=%u maxblock=%u stack=%u tileBuf=%u gps=%u/%d/%d/%d "
                   "lat=%.5f lon=%.5f | %s | %s\n",
                   (unsigned)gBootCount, (unsigned)(millis() / 1000),
                   (int)screenSleepAwake(&gScreen), zoom, (int)sdReady, (int)netReady, lastDrawn, lastFailed,
@@ -2540,6 +2710,7 @@ void loop() {
                   pwrType, pwrLevel, pwrChg, pwrMv, (int)pwrUsb, pwrTr.trend, pwrSm.shown,
                   (unsigned)ESP.getFreeHeap(),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                  (unsigned)uxTaskGetStackHighWaterMark(NULL),   // least ever free, in bytes
                   (unsigned)tileBufSize, (unsigned)gpsBaud, (int)gpsValid,
                   gpsFixQ, gpsSatsUsed, gpsLat, gpsLon, bootLog, sdLog);
   }

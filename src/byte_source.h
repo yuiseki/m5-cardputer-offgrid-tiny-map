@@ -6,8 +6,8 @@
 //   - device: an SD file (`SdSource`, implemented in a separate file)
 // can both be handled by the same decoder.
 //
-// `Cursor` layers a small window (512B) over the byte source, so varints can be read one byte at a time **cheaply**.
-// Issuing a 1-byte read to SD every single time would be slow, so the window batches them.
+// `Cursor` layers a 2 KiB window over the byte source so sequential protobuf reads and
+// short forward skips stay in RAM without invalidating the buffered sector.
 #pragma once
 
 #include <stddef.h>
@@ -44,7 +44,7 @@ struct MemSource : ByteSource {
   }
 };
 
-// A window for sequential reads. Holds a small buffer for **reading protobuf varints cheaply**
+// A window for sequential reads. Holds a 2 KiB buffer for reading protobuf varints and strings cheaply.
 class Cursor {
  public:
   Cursor(ByteSource &src, uint64_t begin, uint64_t end)
@@ -53,10 +53,10 @@ class Cursor {
   uint64_t tell() const { return pos_; }
   uint64_t end() const { return end_; }
   bool eof() const { return pos_ >= end_; }
-  void seek(uint64_t p) { pos_ = p; }           // the window is re-laid in next()
+  void seek(uint64_t p) { pos_ = p; }           // preserves buf_ if p still falls inside [bufOff_, bufOff_+bufLen_)
 
   // Reads 1 byte and advances. Refills when the window runs out
-  uint8_t next() {
+  inline uint8_t next() {
     if (pos_ < bufOff_ || pos_ >= bufOff_ + bufLen_) refill();
     if (bufLen_ == 0) {
       // Nothing came back: past the end, or the card was pulled. Move to the end
@@ -67,7 +67,29 @@ class Cursor {
     return buf_[(size_t)(pos_++ - bufOff_)];
   }
 
-  uint64_t varint() {
+  inline uint64_t varint() {
+    if (pos_ >= bufOff_ && pos_ < bufOff_ + bufLen_ && pos_ < end_) {
+      const size_t idx = (size_t)(pos_ - bufOff_);
+      const uint8_t b0 = buf_[idx];
+      if (!(b0 & 0x80)) {
+        pos_++;
+        return b0;
+      }
+      size_t avail = bufLen_ - idx;
+      if (end_ - pos_ < avail) avail = (size_t)(end_ - pos_);
+      if (avail >= 10) {
+        const uint8_t *p = buf_ + idx;
+        uint64_t r = (uint64_t)(b0 & 0x7Fu);
+        for (int i = 1; i < 10; ++i) {
+          const uint8_t b = p[i];
+          r |= (uint64_t)(b & 0x7Fu) << (i * 7);
+          if (!(b & 0x80)) {
+            pos_ += (uint64_t)(i + 1);
+            return r;
+          }
+        }
+      }
+    }
     uint64_t r = 0;
     int s = 0;
     while (pos_ < end_) {
@@ -79,12 +101,29 @@ class Cursor {
     return r;
   }
 
-  // Copies len bytes from the current position into dst and advances (used for e.g. value strings)
+  // Copies len bytes from the current position into dst and advances without discarding buf_
   size_t take(uint8_t *dst, size_t len) {
-    const size_t k = src_.read(pos_, dst, len);
-    pos_ += k;
-    bufLen_ = 0;                                // invalidate the window (crossing it would cause inconsistency)
-    return k;
+    size_t done = 0;
+    while (done < len) {
+      if (pos_ >= bufOff_ && pos_ < bufOff_ + bufLen_) {
+        const size_t idx = (size_t)(pos_ - bufOff_);
+        const size_t avail = bufLen_ - idx;
+        const size_t k = (len - done < avail) ? (len - done) : avail;
+        memcpy(dst + done, buf_ + idx, k);
+        pos_ += k;
+        done += k;
+      } else if (len - done >= sizeof(buf_)) {
+        const size_t rem = len - done;
+        const size_t got = src_.read(pos_, dst + done, rem);
+        pos_ += got;
+        done += got;
+        if (got < rem) break;
+      } else {
+        refill();
+        if (bufLen_ == 0) break;
+      }
+    }
+    return done;
   }
 
  private:
@@ -95,5 +134,5 @@ class Cursor {
   ByteSource &src_;
   uint64_t pos_, end_, bufOff_;
   size_t bufLen_;
-  uint8_t buf_[512];
+  uint8_t buf_[2048];
 };

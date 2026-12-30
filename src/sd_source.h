@@ -99,16 +99,29 @@ struct SdSource : ByteSource {
 // off is 64-bit (the planet archive is up to 78GiB). ChunkedReader absorbs the chunk boundaries
 struct SdRangeInput : inf::Input {
   ChunkedReader &ch; uint64_t pos, end;
-  uint8_t buf[512]; size_t bn = 0, bi = 0;
+  uint8_t buf[1024]; size_t bn = 0, bi = 0;   // on the stack under inflate; 2048 was no faster
   SdRangeInput(ChunkedReader &c, uint64_t off, uint32_t len) : ch(c), pos(off), end(off + (uint64_t)len) {}
+  bool refill() {
+    if (pos >= end) return false;
+    const uint32_t want = (end - pos < sizeof(buf)) ? (uint32_t)(end - pos) : (uint32_t)sizeof(buf);
+    bn = ch.read64(pos, buf, want); bi = 0; pos += bn;
+    return bn > 0;
+  }
   int get() override {
-    if (bi >= bn) {
-      if (pos >= end) return -1;
-      const uint32_t want = (end - pos < sizeof(buf)) ? (uint32_t)(end - pos) : (uint32_t)sizeof(buf);
-      bn = ch.read64(pos, buf, want); bi = 0; pos += bn;
-      if (bn == 0) return -1;
-    }
+    if (bi >= bn && !refill()) return -1;
     return buf[bi++];
+  }
+  size_t readBuf(uint8_t *dst, size_t maxN) override {
+    size_t done = 0;
+    while (done < maxN) {
+      if (bi >= bn && !refill()) break;
+      const size_t avail = bn - bi;
+      const size_t k = (maxN - done < avail) ? (maxN - done) : avail;
+      memcpy(dst + done, buf + bi, k);
+      bi += k;
+      done += k;
+    }
+    return done;
   }
 };
 
@@ -121,7 +134,7 @@ struct SdRingOutput : inf::Output {
   uint8_t *ring;
   bool ok;
   File &f; long wpos = 0;
-  uint8_t wbuf[1024]; size_t wn = 0;
+  uint8_t wbuf[1024]; size_t wn = 0;         // likewise
   bool owned = false;
   bool failed = false;                 // a write came up short (card full or pulled)
   explicit SdRingOutput(File &file) : f(file) {
@@ -149,9 +162,61 @@ struct SdRingOutput : inf::Output {
     wbuf[wn++] = b; if (wn == sizeof(wbuf)) flush();
     wpos++; return !failed;            // stops the inflate instead of unpacking into nothing
   }
+  bool write(const uint8_t *p, size_t n) override {
+    while (n > 0 && !failed) {
+      const size_t w = (size_t)wpos & 0x7FFF;
+      const size_t remW = 32768 - w;
+      const size_t remB = sizeof(wbuf) - wn;
+      size_t step = n < remW ? n : remW;
+      if (step > remB) step = remB;
+      memcpy(ring + w, p, step);
+      memcpy(wbuf + wn, p, step);
+      p += step;
+      n -= step;
+      wpos += (long)step;
+      wn += step;
+      if (wn == sizeof(wbuf)) flush();
+    }
+    return !failed;
+  }
   bool copy(unsigned dist, unsigned len) override {
-    if ((long)dist > wpos) return false;
-    for (unsigned k = 0; k < len; k++) put(ring[(wpos - dist) & 0x7FFF]);
+    if (dist == 0 || (long)dist > wpos) return false;
+    while (len > 0 && !failed) {
+      const unsigned r = (unsigned)((wpos - (long)dist) & 0x7FFF);
+      const unsigned w = (unsigned)(wpos & 0x7FFF);
+      const unsigned remR = 32768u - r;
+      const unsigned remW = 32768u - w;
+      const unsigned remB = (unsigned)(sizeof(wbuf) - wn);
+      unsigned step = len;
+      if (step > remR) step = remR;
+      if (step > remW) step = remW;
+      if (step > remB) step = remB;
+      if (dist == 32768u) {
+        // r == w: ring already holds these bytes at [w, w+step).
+        memcpy(wbuf + wn, ring + r, step);
+      } else {
+        const unsigned maxSafe = 32768u - dist;
+        if (step > maxSafe) step = maxSafe;
+        if (dist >= step) {
+          memcpy(wbuf + wn, ring + r, step);
+          memcpy(ring + w, wbuf + wn, step);
+        } else if (dist == 1u) {
+          const uint8_t v = ring[r];
+          memset(ring + w, v, step);
+          memset(wbuf + wn, v, step);
+        } else {
+          for (unsigned k = 0; k < step; ++k) {
+            const uint8_t b = ring[r + k];
+            ring[w + k] = b;
+            wbuf[wn + k] = b;
+          }
+        }
+      }
+      wn += step;
+      wpos += (long)step;
+      len -= step;
+      if (wn == sizeof(wbuf)) flush();
+    }
     return !failed;
   }
   long total() const override { return wpos; }

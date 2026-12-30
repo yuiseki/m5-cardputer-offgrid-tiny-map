@@ -70,6 +70,12 @@ class Archive {
   ByteSource &src_;
   Header h_;
   bool opened_ = false;
+  // Last first-level leaf directory range [leafMinId_, leafNextId_), so adjacent
+  // tiles sharing a leaf skip decompressing the root directory twice.
+  bool hasLeafCache_ = false;
+  uint64_t leafMinId_ = 0, leafNextId_ = 0;
+  uint64_t leafDirOff_ = 0;
+  uint32_t leafDirLen_ = 0;
 };
 
 }  // namespace pmt

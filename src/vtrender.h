@@ -10,6 +10,8 @@
 
 #include "byte_source.h"
 
+namespace vtile { struct LayerIndex; }
+
 // RGB565 logical value (byte order is matched via swap at write time)
 static inline uint16_t vtRgb(uint8_t r, uint8_t g, uint8_t b) {
   return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
@@ -54,7 +56,8 @@ class VtRender {
   // which would paint water over the roads. So a priority plane decides instead,
   // and setPriorityPlane must be called first. Without one this falls back to
   // calling renderLayer per name, which is correct but not faster.
-  void renderLayers(ByteSource &src, const char *const *names, int n);
+  void renderLayers(ByteSource &src, const char *const *names, int n,
+                    const vtile::LayerIndex *idx = nullptr);
 
   // One byte per pixel, w*h, owned by the caller and zeroed before each pass. Pass
   // nullptr to go back to unconditional writes, which is what renderLayer alone
