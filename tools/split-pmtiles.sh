@@ -234,7 +234,9 @@ else
   echo "== verify =="
   VLOG=$(mktemp)
   trap 'rm -f "$VLOG"' EXIT
-  if ( cd "$DST" && sha256sum -c "$(basename "$MAN")" ) | tee "$VLOG"; then
+  # LC_ALL=C because the word FAILED is parsed below, and sha256sum translates it.
+  # In a Japanese locale no bad chunk was found, so none was removed or repaired.
+  if ( cd "$DST" && LC_ALL=C sha256sum -c "$(basename "$MAN")" ) | tee "$VLOG"; then
     echo "  all chunks verified"
   else
     # **Chunks that fail here are deleted, together with their manifest lines.**
