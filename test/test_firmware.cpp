@@ -133,14 +133,11 @@ static void everyBuiltInSourceDraws() {
 static void tilePlacement() {
   boot();
   zoom = 3; cmd("center 0 0");
-  fake::pngs.clear(); type("r");
-  // The four tiles around the centre meet in the middle of the map area.
-  std::vector<std::pair<int, int>> at;
-  for (auto &p : fake::pngs) at.push_back({p.x, p.y});
-  OK(at.size() >= 4);
+  // The four tiles around the centre meet in the middle of the map area. Red marks a corner
   const int cx = 120, cy = mapTop() + mapH() / 2;
-  for (auto want : {std::make_pair(cx, cy), std::make_pair(cx - 256, cy), std::make_pair(cx, cy - 256), std::make_pair(cx - 256, cy - 256)})
-    OK(std::find(at.begin(), at.end(), want) != at.end());
+  EQ(frame.at(cx, cy), 0xF800);
+  for (auto at : {std::make_pair(cx - 1, cy), std::make_pair(cx, cy - 1), std::make_pair(cx + 1, cy), std::make_pair(cx, cy + 1)})
+    EQ(frame.at(at.first, at.second), 0x07E0);
 }
 static void datelineWraps() {
   boot();
@@ -194,10 +191,21 @@ static void renameUnavailable() {
 }
 static void corruptCacheHeals() {
   boot(); settle();
-  fake::pngDecodes = false; type("r");
+  for (auto &n : fake::card.nodes) if (contains(n.first, ".png")) n.second->data.resize(5000);
+  fake::web = nullptr; type("r");
   OK(lastFailed > 0); EQ(pngFiles(), 0);                       // what will not decode is thrown away
-  fake::pngDecodes = true; type("r");
+  online(); type("r");
   EQ(lastFailed, 0);
+}
+// A size only M5GFX can draw, on a board without the memory for it. The file is
+// good, so it stays: throwing it away meant a download on every redraw.
+static void undecodableTileIsKept() {
+  boot(); wipeTiles(); fake::pngDecodes = false;
+  fake::web = [](const std::string &) { return fake::Reply{200, mk::png(512, 512)}; };
+  dirty = true; settle(); OK(lastFailed > 0); OK(pngFiles() > 0);
+  const size_t asked = fake::requests.size();
+  type("r"); EQ(fake::requests.size(), asked);
+  fake::pngDecodes = true; type("r"); EQ(lastFailed, 0);       // M5GFX draws it when it can
 }
 static void noCardViaRam() {
   boot(false); tick(1);
@@ -573,6 +581,35 @@ static void longLabelIsCutBetweenCharacters() {
   OK(lbl.size() > 7); EQ((lbl.size() - 7) % 3, 0); EQ((uint8_t)lbl[6], lbl.size() - 7);
 }
 
+// Real tiles carry the neighbours' labels in a wide margin. Each belongs to the
+// tile it is in: drawn from this one too, it lands on the edge, in the wrong
+// place. Seoul was in the Sea of Japan and Tokyo stood beside itself.
+static void labelsOfNeighbouringTiles() {
+  mk::Layer p("place"); int rank = 1;
+  for (mk::P at : {mk::P{-1500, 2048}, mk::P{5000, 2048}, mk::P{2048, -300}, mk::P{2048, 4096}})
+    p.add(mk::POINT, {{at}}, {{"name", mk::Layer::str("Else")}, {"rank", mk::Layer::integer(rank++)}});
+  p.add(mk::POINT, {{{2048, 1024}}}, {{"name", mk::Layer::str("Here")}, {"rank", mk::Layer::integer(9)}});
+  fake::card.put("/map.pmtiles", world(1, mk::tile({p})));
+  boot(true, false); type("`"); zoom = 1; cmd("center 0 0"); type("l");
+  const std::string lbl = fake::card.get("/vtcache/1/1/0.lbl");
+  OK(contains(lbl, "Here")); OK(!contains(lbl, "Else"));
+  // Caches written before this was fixed hold them clamped to the edge
+  for (const char *name : {"/vtcache/1/0/0.lbl", "/vtcache/1/1/0.lbl", "/vtcache/1/0/1.lbl", "/vtcache/1/1/1.lbl"})
+    fake::card.put(name, std::string("\x01\0\0\0\0\x08\x05Stale\x01\0\xff\x0f\0\x08\x05Stale\x02\0\0\x08\0\x08\x05" "Valid", 36));
+  bool valid = false;
+  for (int32_t dx : {-64, 64, 128}) { cmd("center 0 0"); wx18 += dx * (1 << 17); wy18 -= 128 << 17; dirty = true; settle(); OK(!onScreen("Stale")); valid |= onScreen("Valid"); }
+  OK(valid);
+}
+// The board cannot hold a TLS session. The fake one asks for what mbedTLS does,
+// from a heap that must stay untouched so that Wi-Fi can go on receiving.
+static void tlsStaysOffTheHeap() {
+  boot(); wipeTiles(); fake::tlsHeap = 0;
+  for (int i = 0; i < mapN; i++) {
+    cmd("maps use " + std::to_string(i)); EQ(lastFailed, 0);
+  }
+  OK(!contains(Serial.out, "outlived"));
+}
+
 // ---- Serial line handling ---------------------------------------------------------
 static void serialOverflow() {
   boot(); settle(); Serial.out.clear();
@@ -629,7 +666,7 @@ int main() {
   RUN(bootFresh); RUN(bootNoCard); RUN(bootCount); RUN(bootKeepsUserMaps);
   RUN(onboardingFlow); RUN(wifiNavigation); RUN(passwordsStayPrivate);
   RUN(rasterCache); RUN(everyBuiltInSourceDraws); RUN(tilePlacement); RUN(datelineWraps);
-  RUN(badRepliesAreNotCached); RUN(cardFullWhileFetching); RUN(renameUnavailable); RUN(corruptCacheHeals); RUN(noCardViaRam);
+  RUN(badRepliesAreNotCached); RUN(cardFullWhileFetching); RUN(renameUnavailable); RUN(corruptCacheHeals); RUN(undecodableTileIsKept); RUN(noCardViaRam);
   RUN(panAndZoom); RUN(prefixKeys); RUN(gotoPosition); RUN(screenBlanking); RUN(escInsideScreensGoesBack); RUN(commandLine);
   RUN(mapsScreen); RUN(selectionSurvivesReordering); RUN(reloadShorterList); RUN(mapsOverSerial);
   RUN(gpsDetected); RUN(gpsAbsent); RUN(clockFromGps); RUN(clockFromGpsWithoutWifi); RUN(fakeGpsIgnoresRealOne);
@@ -638,6 +675,7 @@ int main() {
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
   RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
+  RUN(labelsOfNeighbouringTiles); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);
   for (seed = 1; seed <= 12; seed++) scenario("monkey", monkey);
   printf("  [info] %d scenarios\n", scenarios);

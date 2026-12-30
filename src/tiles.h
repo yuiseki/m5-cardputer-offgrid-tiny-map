@@ -4,8 +4,8 @@
 // host, and shares the bus itself with LoRa, so all the init steps and their reasons live in this one place.
 //
 // There are two paths.
-//   - With SD: HTTP -> temp file -> rename -> `drawPng(File*)`. **Caching works**
-//   - Without SD: HTTP -> RAM -> `drawPng(buf)`. Gives up if a single tile doesn't fit
+//   - With SD: HTTP -> temp file -> rename -> `png::decode`. **Caching works**
+//   - Without SD: HTTP -> RAM -> `png::decode`. Gives up if a single tile doesn't fit
 #pragma once
 
 // FS.h **before** M5Unified.h, and the order is load-bearing.
@@ -36,6 +36,11 @@ bool tilesSdReady();
 void tilesSetNet(bool ready);
 void tilesSetBuffer(uint8_t *buf, size_t size);   // shared buffer used by the no-SD path
 void tilesSetUserAgent(const char *ua);           // **Required.** The default UA gets rejected
+
+// Download one tile to the card unless it is there. **Overwrites the canvas**: an https
+// session runs in its memory, there is no other place for one. So fetch everything
+// first, then clear and draw. Does nothing without a card (tileDraw downloads then)
+void tileFetch(M5Canvas *canvas, int z, int x, int y, TileStats *st);
 
 // Draw one tile at (dx,dy) on `canvas`. M5GFX clips anything that overflows
 void tileDraw(M5Canvas *canvas, int z, int x, int y, int dx, int dy, TileStats *st);

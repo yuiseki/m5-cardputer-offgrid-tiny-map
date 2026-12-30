@@ -94,6 +94,22 @@ inline std::string gzipStored(const std::string &raw) {
   return g;
 }
 
+// ---- PNG ----
+// w x h in two colours, green with a red top-left pixel. CRCs are left at zero;
+// the inflated size is what the decoder checks.
+inline std::string png(int w, int h) {
+  auto chunk = [](const char *type, const std::string &d) {
+    std::string o; for (int i = 3; i >= 0; i--) o += (char)(d.size() >> (8 * i));
+    return o + type + d + std::string(4, 0);
+  };
+  std::string hd; for (int v : {w, h}) for (int i = 3; i >= 0; i--) hd += (char)(v >> (8 * i));
+  hd += std::string("\x01\x03\0\0\0", 5);
+  std::string raw; for (int y = 0; y < h; y++) raw += std::string(1 + (size_t)(w + 7) / 8, 0);
+  raw[1] = (char)0x80;
+  std::string z = gzipStored(raw); z = "\x78\x01" + z.substr(10, z.size() - 18) + std::string(4, 0);
+  return std::string("\x89PNG\r\n\x1a\n", 8) + chunk("IHDR", hd) + chunk("PLTE", std::string("\0\xff\0\xff\0\0", 6)) + chunk("IDAT", z) + chunk("IEND", "");
+}
+
 // ---- PMTiles ----
 struct Entry { uint64_t id, off; uint32_t len, run; };
 inline std::string directory(const std::vector<Entry> &es) {

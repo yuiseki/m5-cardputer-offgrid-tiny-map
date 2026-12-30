@@ -43,6 +43,7 @@ deps() {
     pmtiles|pmtiles_model) echo "src/pmtiles.cpp src/inflate.cpp" ;;
     far_offsets)  echo "src/pmtiles.cpp src/inflate.cpp" ;;
     inflate_zlib) echo "src/inflate.cpp -lz" ;;
+    png_tile)     echo "src/png_tile.cpp src/inflate.cpp -lz" ;;
     damage)       echo "src/vtile.cpp src/vtrender.cpp src/pmtiles.cpp src/inflate.cpp" ;;
     limits)       echo "src/b64.cpp src/ex_cmd.cpp src/geo.cpp src/gps_smooth.cpp src/map_url.cpp src/nmea.cpp src/power_view.cpp src/track_log.cpp src/wigle.cpp" ;;
     stores)       echo "$fakes -Wno-format-truncation src/maps_store.cpp src/map_url.cpp src/wifi_store.cpp src/wigle_store.cpp src/wigle.cpp" ;;

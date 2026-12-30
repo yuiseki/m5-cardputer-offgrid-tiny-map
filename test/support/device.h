@@ -64,7 +64,7 @@ inline void scenario(const char *name, void (*body)()) {
   }
 }
 
-inline const std::string PNG = std::string("\x89PNG\r\n\x1a\n", 8) + std::string(200, 'p');
+inline const std::string PNG = mk::png(256, 256);
 inline void online() {
   fake::aps = {{"home", "secret pass", "AA:BB:CC:00:00:01", -50}};
   fake::web = [](const std::string &) { return fake::Reply{200, PNG}; };

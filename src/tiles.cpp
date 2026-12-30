@@ -12,6 +12,8 @@
 
 #include "geo.h"
 #include "maps_store.h"
+#include "png_tile.h"
+#include "tls_room.h"
 
 // See initSd below for the story of how SD and the LCD fight over the SPI host
 static const int SD_SCK = 40, SD_MOSI = 14, SD_MISO = 39, SD_CS = 12;
@@ -159,6 +161,30 @@ static bool looksLikePng(const char *path) {
   return ok;
 }
 
+// Copies the body to `f`. HTTPClient::writeToStream allocates 4 KB for this, and
+// with a TLS session open there is no such block left: every https tile failed
+// with TOO_LESS_RAM. A small buffer on the stack always fits.
+// Returns the number of bytes written; short on a timeout or a full card
+static int bodyToFile(HTTPClient &http, File &f, int want) {
+  if (want <= 0) return http.writeToStream(&f);        // length unknown: it handles chunked replies
+  uint8_t buf[1024];
+  WiFiClient *s = http.getStreamPtr();
+  int got = 0;
+  uint32_t t0 = millis();
+  while (got < want && millis() - t0 < HTTP_TIMEOUT_MS) {
+    const int avail = s->available();
+    if (avail <= 0) {
+      if (!http.connected()) break;                    // the server hung up early
+      delay(2); continue;
+    }
+    const int n = s->read(buf, min(min(avail, want - got), (int)sizeof(buf)));
+    if (n <= 0) { delay(2); continue; }
+    if (f.write(buf, n) != (size_t)n) break;
+    got += n; t0 = millis();
+  }
+  return got;
+}
+
 // Stream directly from HTTP to SD. **Writes to a temp file, then renames**, so
 // a file cut off midway never remains in the cache (if it did, it would lock in a black tile)
 static bool fetchToSd(int z, int x, int y) {
@@ -183,6 +209,9 @@ static bool fetchToSd(int z, int x, int y) {
   // **Use TLS for https sources.** There's no clock or certificate store, so
   // `setInsecure()` (no server authentication). Since these are public map tiles
   // the real-world harm is small, but note explicitly that **the server is not authenticated**
+  // The frame is not being drawn yet, so the session can live in it (see tileFetch)
+  const bool tls = mapSrc[srcActive].tls;
+  const TlsRoom room(tls ? gCanvas->getBuffer() : nullptr, (size_t)gCanvas->width() * gCanvas->height() * 2);
   WiFiClient plain;
   WiFiClientSecure sec;
   if (mapSrc[srcActive].tls) sec.setInsecure();
@@ -197,7 +226,7 @@ static bool fetchToSd(int z, int x, int y) {
   SD.remove(TMP_TILE);
   File f = SD.open(TMP_TILE, FILE_WRITE);
   if (!f) { Serial.printf("[fetch] open tmp FAILED\n"); http.end(); return false; }
-  int written = http.writeToStream(&f);
+  const int written = bodyToFile(http, f, want);
   f.close();
   http.end();
   // **Never accept something cut off midway.** This check used to be lax,
@@ -235,6 +264,49 @@ static bool fetchToSd(int z, int x, int y) {
   return true;
 }
 
+// ---- PNG -> frame ----
+struct FileInput : inf::Input {
+  File &f; uint8_t buf[512]; int n = 0, i = 0;
+  explicit FileInput(File &file) : f(file) {}
+  int get() override {
+    if (i >= n) { n = (int)f.read(buf, sizeof(buf)); i = 0; if (n <= 0) { n = 0; return -1; } }
+    return buf[i++];
+  }
+};
+struct Dest { uint16_t *fb; int w, h, x, y; };
+
+static void pngRow(int row, const uint8_t *px, int w, void *ctx) {
+  const Dest &d = *(const Dest *)ctx;
+  const int y = d.y + row;
+  if (y < 0 || y >= d.h) return;
+  for (int i = 0; i < w; i++, px += 4) {
+    const int x = d.x + i;
+    if (x < 0 || x >= d.w || !px[3]) continue;
+    uint16_t &out = d.fb[y * d.w + x];               // the frame holds byte-swapped pixels
+    int r = px[0], g = px[1], b = px[2];
+    if (px[3] != 255) {                              // blend over what is there
+      const uint16_t v = (uint16_t)((out << 8) | (out >> 8));
+      const int a = px[3], k = 255 - a;
+      r = (r * a + (v >> 11) * 255 / 31 * k) / 255;
+      g = (g * a + ((v >> 5) & 63) * 255 / 63 * k) / 255;
+      b = (b * a + (v & 31) * 255 / 31 * k) / 255;
+    }
+    const uint16_t c = (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+    out = (uint16_t)((c << 8) | (c >> 8));
+  }
+}
+
+// Unsupported also when the window is not to be had: the file itself is not to blame
+static png::Result drawPngTile(inf::Input &in, int dx, int dy) {
+  inf::reserveWindow();
+  uint8_t *win = inf::acquireWindow();
+  if (!win) return png::Result::Unsupported;
+  Dest d = {(uint16_t *)gCanvas->getBuffer(), gCanvas->width(), gCanvas->height(), dx, dy};
+  const png::Result r = png::decode(in, win, pngRow, &d);
+  inf::releaseWindow(win);
+  return r;
+}
+
 // Path used only when there's no SD. Loads the whole PNG into RAM, so high zoom levels fail
 static bool drawTileViaRam(int z, int x, int y, int dx, int dy) {
   if (!gNetReady) return false;
@@ -268,7 +340,12 @@ static bool drawTileViaRam(int z, int x, int y, int dx, int dy) {
     else delay(2);
   }
   http.end();
-  bool ok = (got == sz) && gCanvas->drawPng(b, sz, dx, dy);
+  bool ok = got == sz;
+  if (ok) {
+    inf::MemInput in(b, (size_t)sz);
+    const png::Result r = drawPngTile(in, dx, dy);
+    ok = r == png::Result::Ok || (r == png::Result::Unsupported && gCanvas->drawPng(b, sz, dx, dy));
+  }
   if (!ok) Serial.printf("[tile] z%d %d/%d got=%d/%d decode=%d\n",
                          z, x, y, got, sz, (int)(got == sz));
   return ok;
@@ -288,24 +365,25 @@ static void drawTileInner(int z, int x, int y, int dx, int dy, TileStats *st) {
 
   char path[GEO_TILE_PATH_MAX];
   tilePath(z, x, y, path, sizeof(path));
-  bool cached = looksLikePng(path);
-  if (!cached) {
-    if (!fetchToSd(z, x, y)) { st->failed++; return; }
-    st->fromNet++;
-  } else {
-    st->fromSd++;
-  }
+  if (!looksLikePng(path)) { st->failed++; return; }     // tileFetch has had its try
+  st->fromSd++;
   // drawPngFile(fs, path, ...) can't be used. In this M5GFX, DataWrapperT<T>
   // is only instantiated for fs::File, not for other types; passing fs::FS /
   // fs::SDFS fails to compile with "abstract type DataWrapperT<...>".
   // Use **drawPng that takes a fs::File\*** since that instantiation exists
   File f = SD.open(path, FILE_READ);
-  bool ok = f && gCanvas->drawPng(&f, dx, dy);
+  // It is the fallback only: it wants 43 KB in one block, which is rarely there
+  png::Result r = png::Result::Corrupt;
+  if (f) { FileInput in(f); r = drawPngTile(in, dx, dy); }
+  bool ok = r == png::Result::Ok;
+  if (r == png::Result::Unsupported) { f.seek(0); ok = gCanvas->drawPng(&f, dx, dy); }
   if (f) f.close();
   if (ok) {
     st->drawn++;
   } else {
-    SD.remove(path);        // don't let a corrupted cache stick around
+    // Don't let a corrupted cache stick around. **Only a corrupt one**: deleting a good
+    // tile for want of memory downloaded it again on every redraw
+    if (r == png::Result::Corrupt) SD.remove(path);
     st->failed++;
   }
 }
@@ -314,6 +392,17 @@ static void drawTileInner(int z, int x, int y, int dx, int dy, TileStats *st) {
 bool tilesInitSd(char *sdLog, size_t sdLogN, char *bootLog, size_t bootLogN) {
   gSdReady = initSd(sdLog, sdLogN, bootLog, bootLogN);
   return gSdReady;
+}
+
+void tileFetch(M5Canvas *canvas, int z, int x, int y, TileStats *st) {
+  gCanvas = canvas;
+  const int32_t nt = (int32_t)1 << z;
+  if (!gSdReady || y < 0 || y >= nt) return;
+  x = ((x % nt) + nt) % nt;
+  char path[GEO_TILE_PATH_MAX];
+  tilePath(z, x, y, path, sizeof(path));
+  if (looksLikePng(path) || !fetchToSd(z, x, y)) return;
+  st->fromNet++; st->fromSd--;                     // tileDraw will find it on the card and count it there
 }
 
 void tileDraw(M5Canvas *canvas, int z, int x, int y, int dx, int dy, TileStats *st) {

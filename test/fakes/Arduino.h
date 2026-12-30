@@ -185,6 +185,23 @@ class HardwareSerial : public Stream {
 #define MALLOC_CAP_8BIT 0
 namespace fake { inline uint32_t largestBlock = 69000; }
 inline size_t heap_caps_get_largest_free_block(int) { return fake::largestBlock; }
+// Only what goes through heap_caps_* is metered; tlsHeap is what is left of it.
+#define MALLOC_CAP_INTERNAL 0
+namespace fake { inline long tlsHeap = 1 << 30; }
+inline void *heap_caps_calloc(size_t n, size_t size, int) {
+  const size_t b = n * size;
+  if (b > fake::largestBlock || (long)b > fake::tlsHeap) return nullptr;
+  size_t *p = (size_t *)calloc(1, b + 16);
+  *p = b; fake::tlsHeap -= (long)b;
+  return p + 2;
+}
+inline void heap_caps_free(void *q) {
+  if (!q) return;
+  size_t *p = (size_t *)q - 2;
+  fake::tlsHeap += (long)*p; free(p);
+}
+typedef void *TaskHandle_t;
+inline TaskHandle_t xTaskGetCurrentTaskHandle() { static int loopTask; return &loopTask; }
 struct FakeEsp {
   uint32_t getFreeHeap() const { return 120000; }
   uint32_t getPsramSize() const { return 0; }

@@ -23,6 +23,9 @@ namespace inf {
 // 1036 short. Reserving two 32 KB windows does not work either; that was the
 // same failure moved one step later. Reserve this at boot, while the heap is
 // still whole, and hand it out.
+//
+// It is never given back: 32 KB in one piece does not come again. PNG tiles are
+// decoded in it as well.
 bool reserveWindow();              // true once the window is held
 uint8_t *acquireWindow();          // the window, or nullptr if it is in use
 void releaseWindow(uint8_t *w);    // give it back (ignores a pointer we do not own)

@@ -5,6 +5,7 @@ class WiFiClient {
  public:
   virtual ~WiFiClient() {}
   virtual bool secure() const { return false; }
+  virtual bool handshake() { return true; }
   std::string body;
   size_t pos = 0;
   int available() const { return (int)(body.size() - pos); }

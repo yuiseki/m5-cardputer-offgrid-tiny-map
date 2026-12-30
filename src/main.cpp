@@ -592,9 +592,9 @@ struct LabelFileSink : vtile::Sink {
   }
   void part(const vtile::Pt *pts, int n, vtile::GeomType type, bool) override {
     if (!pendHas || type != vtile::GeomType::Point || n < 1) return;
-    int tx = pts[0].x, ty = pts[0].y;
-    if (tx < 0) tx = 0; else if (tx > 4095) tx = 4095;
-    if (ty < 0) ty = 0; else if (ty > 4095) ty = 4095;
+    const int tx = pts[0].x, ty = pts[0].y;
+    // Outside this tile = a neighbour's label, carried in the margin. That tile draws it
+    if (tx < 0 || tx > 4095 || ty < 0 || ty > 4095) return;
     pendName[44] = 0;                            // the record holds at most 44 bytes
     utf8TrimTail(pendName);
     const int L = (int)strlen(pendName);
@@ -812,6 +812,9 @@ static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
     char name[48];
     if (f.read((uint8_t *)name, L) != L) break;
     name[L] = 0;
+    // Older caches hold the neighbours' labels clamped to the edge. Dropping the outermost
+    // unit hides them without regenerating (a real label sits exactly there 1 time in 1000)
+    if (tx <= 0 || tx >= 4095 || ty <= 0 || ty >= 4095) continue;
     const int sx = ox + (int)((long)tx * pxPerTile / 4096);
     const int sy = oy + (int)((long)ty * pxPerTile / 4096);
     if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) continue;
@@ -1450,6 +1453,9 @@ static void render() {
     int tx1 = (int)floor((double)(left + VW - 1) / TILE);
     int ty1 = (int)floor((double)(top + mapH() - 1) / TILE);
     const int yoff = mapTop();                       // Offset for the top bar
+    // **Download first, draw second.** The https session uses the frame's memory
+    for (int ty = ty0; ty <= ty1; ty++)
+      for (int tx = tx0; tx <= tx1; tx++) tileFetch(&frame, zoom, tx, ty, &st);
     frame.fillSprite(TFT_BLACK);
     for (int ty = ty0; ty <= ty1; ty++)
       for (int tx = tx0; tx <= tx1; tx++)
