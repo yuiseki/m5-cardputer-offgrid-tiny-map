@@ -65,6 +65,7 @@
 #include "ex_cmd.h"           // Pure vim `:command` parser (has tests)
 #include "screen_sleep.h"     // Battery-level smoothing, voltage trend, labeling (has tests)
 #include "screen_out.h"     // Send the screen over serial (M5SHOT01 / ESPREC1)
+#include "tls_room.h"        // Memory for https (see also tiles.cpp)
 #include "utf8.h"           // Cut labels between characters (has tests)
 #include "ui_warn.h"        // Warning shown when nothing could be drawn (has tests)
 
@@ -291,9 +292,6 @@ static double wgLat = 0, wgLon = 0;
 static int wgHits = 0, wgScanned = 0;      // Result of the most recent :wigle
 static uint32_t wgAt = 0;
 static const int WIGLE_QUERY_CAP = 32;     // Cap on new lookups per :wigle run (cached hits don't count)
-// **TLS (mbedTLS) needs ~40KB contiguous.** If the heap is too fragmented to supply that, allocation fails
-// and it crashes (i.e. `:wigle` goes down). If the largest free block is below this, the lookup is skipped instead of crashing
-static const uint32_t WIGLE_TLS_MIN = 48000;
 // **Since there's no fix indoors, marker appearance can't be checked visually.**
 // `gps fake <quality>` lets a position and quality be synthesized (`gps real` clears it)
 static int gpsFake = 0;
@@ -917,6 +915,8 @@ static void wigleCacheStore(const char *bssid, bool hit, double lat, double lon)
 // The response is small, so getString is used. code is the HTTP status code (<=0 means failure)
 static int wigleQuery(const String &name, const String &token, const char *bssid,
                       bool *hit, double *lat, double *lon) {
+  // The session runs in the frame's memory, as for tiles. **The caller clears the frame**
+  const TlsRoom room(frame.getBuffer(), (size_t)VW * VH * 2);
   WiFiClientSecure sec; sec.setInsecure();     // No clock and no CA store, so no server verification
   HTTPClient http;
   char url[96];
@@ -961,17 +961,14 @@ static void doWigleLocate() {
   String name, token; wigleGetKey(name, token);
   WigleAp hits[WIGLE_QUERY_CAP];
   int nhits = 0, cached = 0, queried = 0, skipped = 0, errs = 0;
-  bool lowmem = false;
   for (int i = 0; i < naps; i++) {
     bool hit; double la, lo;
     if (wigleCacheLookup(aps[i].bssid, &hit, &la, &lo)) {
-      cached++;                            // Cache hits need no TLS, so they work even under low memory
+      cached++;                            // Cache hits need no connection
     } else if (!netReady) {
       skipped++; continue;                 // Without a connection, uncached entries can't be looked up
     } else if (queried >= WIGLE_QUERY_CAP) {
       skipped++; continue;                 // Hit the cap. Overflow is deferred to next time
-    } else if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < WIGLE_TLS_MIN) {
-      lowmem = true; skipped++; continue;  // **TLS's contiguous allocation isn't feasible -> skip the lookup instead of crashing**
     } else {
       char msg[24]; snprintf(msg, sizeof(msg), "wigle: %d/%d", i + 1, naps); banner(msg);
       const int code = wigleQuery(name, token, aps[i].bssid, &hit, &la, &lo);
@@ -983,19 +980,17 @@ static void doWigleLocate() {
     if (hit) { hits[nhits].lat = la; hits[nhits].lon = lo; hits[nhits].rssi = aps[i].rssi; nhits++; }
   }
 
+  frame.fillSprite(TFT_BLACK);             // wigleQuery used it as working memory
   wgHits = nhits;
   double la, lo;
   if (nhits > 0 && wigleEstimate(hits, nhits, &la, &lo)) {
     wgLat = la; wgLon = lo; wgValid = true; wgAt = millis();
-    snprintf(exMsg, sizeof(exMsg), "wigle: %d/%d hit%s (zz to go)", nhits, naps,
-             lowmem ? " lowmem" : "");
-  } else if (lowmem) {
-    snprintf(exMsg, sizeof(exMsg), "wigle: low mem, reboot & retry");
+    snprintf(exMsg, sizeof(exMsg), "wigle: %d/%d hit (zz to go)", nhits, naps);
   } else {
     snprintf(exMsg, sizeof(exMsg), "wigle: no hit (%d aps, %d err)", naps, errs);
   }
-  Serial.printf("ok wigle locate scanned=%d cached=%d queried=%d skipped=%d err=%d hit=%d lowmem=%d",
-                naps, cached, queried, skipped, errs, nhits, (int)lowmem);
+  Serial.printf("ok wigle locate scanned=%d cached=%d queried=%d skipped=%d err=%d hit=%d",
+                naps, cached, queried, skipped, errs, nhits);
   if (wgValid) Serial.printf(" lat=%.5f lon=%.5f", wgLat, wgLon);
   Serial.println();
   exMsgAt = millis(); dirty = true;

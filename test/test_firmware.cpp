@@ -413,10 +413,12 @@ static void wigleErrorsAreNotCached() {
   ex("wigle"); OK(!wgValid); OK(onScreen("wigle: no hit (2 aps, 2 err)"));
   EQ(pngFiles("/wigle/"), 0);                                  // an error is not a "not listed"
 }
+// The memory of a real board: no 48 KB block was ever free, so this used to stop
+// before the first lookup, every time.
 static void wigleLowMemory() {
-  wigleSetup(); fake::largestBlock = 30000; fake::requests.clear();
-  ex("wigle"); OK(onScreen("low mem"));
-  for (auto &r : fake::requests) OK(!contains(r.url, "wigle.net"));
+  wigleSetup(); fake::largestBlock = 18420; fake::tlsHeap = 0;
+  ex("wigle"); OK(wgValid); OK(onScreen("wigle: 1/2 hit (zz to go)"));
+  OK(!contains(Serial.out, "outlived"));
 }
 static void wigleNoKey() { boot(); ex("wigle"); OK(onScreen("wigle: no key")); }
 
