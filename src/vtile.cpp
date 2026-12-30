@@ -33,15 +33,36 @@ int Tags::valIndexOf(const char *key) const {
   for (int i = 0; i < nPairs; i++) if (pairs[i * 2] == ki) return pairs[i * 2 + 1];
   return -1;
 }
-bool Tags::str(const char *key, char *out, size_t cap) const {
+bool Tags::value(const char *key, size_t *beg, size_t *end) const {
   const int vi = valIndexOf(key);
-  if (vi < 0 || vi >= nVals || !src || cap == 0) return false;
-  size_t p = valPos[vi];
-  const size_t end = (vi + 1 < nVals) ? valPos[vi + 1] : p + 1024;
+  if (vi < 0 || vi >= nVals || !src) return false;
+  // From the nearest indexed value, step over the ones before it
+  size_t p = valPos[vi >> valShift];
+  int left = vi & ((1 << valShift) - 1);
+  const uint64_t size = src->size();
+  while (p < size) {
+    const size_t at = p;
+    const uint64_t k = readVarintAt(*src, p);
+    if (p == at) break;
+    const uint32_t fn = (uint32_t)(k >> 3), fw = (uint32_t)(k & 7);
+    if (fw == 2) {
+      const uint64_t len = readVarintAt(*src, p);
+      const size_t e = (size_t)endOf(p, len, size);
+      if (fn == 4 && left-- == 0) { *beg = p; *end = e; return true; }
+      p = e;
+    }
+    else if (fw == 0) { readVarintAt(*src, p); }
+    else if (fw == 5) p += 4; else if (fw == 1) p += 8; else break;
+  }
+  return false;
+}
+bool Tags::str(const char *key, char *out, size_t cap) const {
+  size_t p, end;
+  if (cap == 0 || !value(key, &p, &end)) return false;
   while (p < end) {
     const size_t at = p;
     const uint64_t k = readVarintAt(*src, p);
-    if (p == at) break;                              // unreadable: `end` can lie past the file
+    if (p == at) break;
     const uint32_t fn = (uint32_t)(k >> 3), fw = (uint32_t)(k & 7);
     if (fn == 1 && fw == 2) {
       const uint64_t slen = readVarintAt(*src, p);
@@ -56,14 +77,12 @@ bool Tags::str(const char *key, char *out, size_t cap) const {
   return false;
 }
 long Tags::num(const char *key, long def) const {
-  const int vi = valIndexOf(key);
-  if (vi < 0 || vi >= nVals || !src) return def;
-  size_t p = valPos[vi];
-  const size_t end = (vi + 1 < nVals) ? valPos[vi + 1] : p + 64;
+  size_t p, end;
+  if (!value(key, &p, &end)) return def;
   while (p < end) {
     const size_t at = p;
     const uint64_t k = readVarintAt(*src, p);
-    if (p == at) break;                              // unreadable: `end` can lie past the file
+    if (p == at) break;
     const uint32_t fn = (uint32_t)(k >> 3), fw = (uint32_t)(k & 7);
     if ((fn == 4 || fn == 5 || fn == 7) && fw == 0) return (long)readVarintAt(*src, p);
     if (fn == 6 && fw == 0) { const uint64_t z = readVarintAt(*src, p); return (long)((z >> 1) ^ (~(z & 1) + 1)); }
@@ -167,8 +186,10 @@ static void layer(ByteSource &src, Cursor &c, size_t lbeg, size_t lend, Sink &si
 
   const bool doTags = sink.wantTags();
   // Accumulates key names; for values, keeps **only the message position** (the value body is read on demand)
-  static char keyNames[512]; static int keyOff[48]; int nKeys = 0, keyBufPos = 0;
-  static uint32_t valPos[768]; int nVals = 0;
+  // Observed over a planet: 88 keys in 744 bytes (one per language), 83 tags on one place
+  static const int MAX_KEYS = 128, MAX_PAIRS = 128, VAL_SLOTS = 768;
+  static char keyNames[1280]; static int keyOff[MAX_KEYS]; int nKeys = 0, keyBufPos = 0;
+  static uint32_t valPos[VAL_SLOTS]; int nVals = 0, valShift = 0;
   if (doTags) {
     c.seek(lbeg);
     while (c.tell() < lend) {                        // keys(field 3)
@@ -176,7 +197,7 @@ static void layer(ByteSource &src, Cursor &c, size_t lbeg, size_t lend, Sink &si
       if (num == 3 && wire == 2) {
         const uint64_t klen = c.varint();
         const size_t k = (klen < 40) ? (size_t)klen : 40;
-        if (nKeys < 48 && keyBufPos + (int)k + 1 < (int)sizeof(keyNames)) {
+        if (nKeys < MAX_KEYS && keyBufPos + (int)k + 1 < (int)sizeof(keyNames)) {
           keyOff[nKeys++] = keyBufPos;
           c.take((uint8_t *)(keyNames + keyBufPos), k); keyBufPos += (int)k;
           keyNames[keyBufPos++] = 0;
@@ -186,12 +207,19 @@ static void layer(ByteSource &src, Cursor &c, size_t lbeg, size_t lend, Sink &si
     }
     c.seek(lbeg);
     while (c.tell() < lend) {                        // values(field 4): position only
+      const uint32_t at = (uint32_t)c.tell();
       uint32_t num, wire; field(c, &num, &wire);
       if (num == 4 && wire == 2) {
-        const uint64_t vlen = c.varint();
-        if (nVals < 768) valPos[nVals++] = (uint32_t)c.tell();
-        c.seek(endOf(c.tell(), vlen, lend));
-      } else skip(c, wire);
+        if (!(nVals & ((1 << valShift) - 1))) {
+          if ((nVals >> valShift) == VAL_SLOTS) {    // full: keep every other one
+            for (int i = 0; i < VAL_SLOTS / 2; i++) valPos[i] = valPos[i * 2];
+            valShift++;
+          }
+          valPos[nVals >> valShift] = at;
+        }
+        nVals++;
+      }
+      skip(c, wire);
     }
   }
 
@@ -213,17 +241,17 @@ static void layer(ByteSource &src, Cursor &c, size_t lbeg, size_t lend, Sink &si
       }
       if (gt != GeomType::Unknown) {
         Tags tags;
-        static int pairs[128]; int nPairs = 0;
+        static int pairs[MAX_PAIRS * 2]; int nPairs = 0;
         if (doTags && tbeg) {
           Cursor tc = fc; tc.seek(tbeg);
-          while (tc.tell() < tend && nPairs < 64) {
+          while (tc.tell() < tend && nPairs < MAX_PAIRS) {
             const int ki = (int)tc.varint();
             if (tc.tell() >= tend) break;
             const int vi = (int)tc.varint();
             pairs[nPairs * 2] = ki; pairs[nPairs * 2 + 1] = vi; nPairs++;
           }
           tags.src = &src; tags.keyNames = keyNames; tags.keyOff = keyOff; tags.nKeys = nKeys;
-          tags.valPos = valPos; tags.nVals = nVals; tags.pairs = pairs; tags.nPairs = nPairs;
+          tags.valPos = valPos; tags.valShift = valShift; tags.nVals = nVals; tags.pairs = pairs; tags.nPairs = nPairs;
         }
         sink.feature(gt, tags);
         if (gbeg) geometry(fc, gbeg, gend, gt, sink);

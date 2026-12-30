@@ -23,6 +23,8 @@ class Preferences {
   bool clear() { if (!w()) return false; fake::nvs[ns_].clear(); return true; }
   bool isKey(const char *k) { check(k); return open_ && fake::nvs[ns_].count(k); }
   size_t putString(const char *k, const String &v) { return put(k, v.c_str()) ? v.length() : 0; }
+  size_t putInt(const char *k, int32_t v) { return put(k, std::to_string(v)) ? 4 : 0; }
+  int32_t getInt(const char *k, int32_t def = 0) { return isKey(k) ? (int32_t)strtol(fake::nvs[ns_][k].c_str(), nullptr, 10) : def; }
   size_t putUInt(const char *k, uint32_t v) { return put(k, std::to_string(v)) ? 4 : 0; }
   String getString(const char *k, const char *def = "") {
     return isKey(k) ? String(fake::nvs[ns_][k]) : String(def);

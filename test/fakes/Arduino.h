@@ -40,8 +40,8 @@ inline void setUnix(long long t) { epoch = t; epochAtMs = nowMs; }
 inline uint32_t millis() { return (uint32_t)fake::nowMs; }
 inline void delay(uint32_t ms) { fake::nowMs += ms; }
 inline void delayMicroseconds(uint32_t) {}
-inline void configTime(long, int, const char *, const char * = nullptr, const char * = nullptr) {
-  setenv("TZ", "JST-9", 1);          // the firmware asks for UTC+9
+inline void configTime(long sec, int, const char *, const char * = nullptr, const char * = nullptr) {
+  setenv("TZ", sec ? "XXX-1" : "UTC0", 1);   // overwrites TZ, as the real one does
   tzset();
 }
 

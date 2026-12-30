@@ -15,6 +15,8 @@ enum class ExCmd {
   Vmap,
   Intro,
   VtClear,
+  Lang,      // takes arguments
+  Tz,        // takes arguments
   Unknown,
 };
 

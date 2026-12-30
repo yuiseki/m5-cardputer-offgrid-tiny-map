@@ -33,8 +33,11 @@ struct Tags {
   const char *keyNames = nullptr;   // \0-delimited key names
   const int *keyOff = nullptr;      // each key name's position within keyNames
   int nKeys = 0;
-  const uint32_t *valPos = nullptr; // each Value message's byte position within the tile
-  int nVals = 0;
+  // Where every 2^valShift-th value starts within the tile. A place layer holds up to
+  // 37,000 values at z2 (every name in every language), too many to index one by one
+  const uint32_t *valPos = nullptr;
+  int valShift = 0;
+  int nVals = 0;                    // all of them, not only the indexed ones
   const int *pairs = nullptr;       // the feature's tag pairs [k0,v0,k1,v1,...]
   int nPairs = 0;                   // number of pairs
 
@@ -42,6 +45,9 @@ struct Tags {
   int valIndexOf(const char *key) const;      // index of the key's value. -1 if absent
   bool str(const char *key, char *out, size_t cap) const;  // string value. False if absent
   long num(const char *key, long def) const;               // numeric value. def if absent
+
+ private:
+  bool value(const char *key, size_t *beg, size_t *end) const;   // the key's Value message
 };
 
 // The decoder hands its results here. Rendering, labeling, etc. implement this

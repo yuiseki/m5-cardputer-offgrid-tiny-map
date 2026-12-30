@@ -39,6 +39,8 @@ fakes="-Itest/fakes"
 # a test that never runs is worse than no test, because the suite still says PASS.
 deps() {
   case "$1" in
+    place_lang)   echo "src/place_lang.cpp src/vtile.cpp" ;;
+    vtile_names)  echo "src/vtile.cpp" ;;
     vtrender|vtrender_zoom) echo "src/vtrender.cpp src/vtile.cpp" ;;
     pmtiles|pmtiles_model) echo "src/pmtiles.cpp src/inflate.cpp" ;;
     far_offsets)  echo "src/pmtiles.cpp src/inflate.cpp" ;;

@@ -41,6 +41,7 @@
 #include "wigle_store.h"     // WiGLE API key (NVS primary, SD import path)
 #include "geo.h"            // World-pixel coordinates (has tests)
 #include "nmea.h"           // GPS sentence parsing (has tests)
+#include "place_lang.h"       // Language of place names, clock offset (has tests)
 #include "gps_fake.h"       // `gps fake` arguments (has tests)
 #include "gps_smooth.h"     // GPS coordinate smoothing (has tests)
 #include "track_log.h"       // GPS logger (CSV/GPX, has tests)
@@ -201,6 +202,25 @@ static bool netReady = false;
 // filenames fall back to a sequential counter
 static bool timeIsValid() { return time(nullptr) > 1600000000; }
 
+// ---- Language and time zone ---------------------------------------------------
+// `:lang` and `:tz`, kept in NVS. The device cannot tell where its user lives
+static char gLang[4] = "en";
+static int gTzMin = 0;                 // minutes east of UTC. 0 = the clock says "UTC"
+
+static void tzApply() {
+  char tz[16]; tzPosix(gTzMin, tz, sizeof(tz));
+  setenv("TZ", tz, 1);
+  tzset();
+}
+static void localeLoad() {
+  Preferences p; p.begin("locale", true);
+  const String l = p.getString("lang", "en");
+  gTzMin = p.getInt("tz", 0);
+  p.end();
+  snprintf(gLang, sizeof(gLang), "%s", langOk(l.c_str()) ? l.c_str() : "en");
+  tzApply();
+}
+
 static void setNetReady(bool v) {
   netReady = v;
   tilesSetNet(v);
@@ -208,7 +228,8 @@ static void setNetReady(bool v) {
   // The onboard RTC keeps running as long as power is on, so the clock stays valid even if we go offline afterward
   static bool ntpStarted = false;
   if (v && !ntpStarted) {
-    configTime(9 * 3600, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");  // Display in JST; time() itself is UTC
+    configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+    tzApply();                         // configTime overwrites TZ
     ntpStarted = true;
   }
 }
@@ -465,18 +486,23 @@ static void powerLabel(char *out, size_t n) {
 
 // Draw the current position as a red circle, outlined in white so it doesn't blend into the map colors
 static void drawWigleMarker();     // Defined below. Called from render
-static void drawGpsMarker() {
-  if (!gpsValid) return;
+// Where a position is on the screen. false: not in view (16 px of margin)
+static bool toScreen(double lat, double lon, int *x, int *y) {
   int32_t px, py;
-  latLonToWorld(gpsLat, gpsLon, ZREF, &px, &py);
+  latLonToWorld(lat, lon, ZREF, &px, &py);
   const int32_t left = curX() - VW / 2, top = curY() - mapH() / 2;
   int sx = (int)((px >> (ZREF - zoom)) - left);
-  int sy = (int)((py >> (ZREF - zoom)) - top) + mapTop();   // Shift down by the top bar's height
+  const int sy = (int)((py >> (ZREF - zoom)) - top) + mapTop();   // Shift down by the top bar's height
   // Longitude wraps around, so if it's off-screen, shift by one world circumference and re-check
   const int32_t wsz = worldSizeRef() >> (ZREF - zoom);
   if (sx < -16) sx += wsz; else if (sx > VW + 16) sx -= wsz;
-  if (sx < -16 || sx > VW + 16 ||
-      sy < mapTop() - 16 || sy > mapTop() + mapH() + 16) return;
+  *x = sx; *y = sy;
+  return sx >= -16 && sx <= VW + 16 && sy >= mapTop() - 16 && sy <= mapTop() + mapH() + 16;
+}
+
+static void drawGpsMarker() {
+  int sx, sy;
+  if (!gpsValid || !toScreen(gpsLat, gpsLon, &sx, &sy)) return;
 
   // **Quality 6 = dead reckoning is drawn "pale red."** A position is shown, but it wasn't obtained
   // directly from satellites; it's estimated from recent motion, so its trust level differs.
@@ -497,15 +523,8 @@ static void drawGpsMarker() {
 // Marker for WiGLE positioning. Drawn as a large hollow cyan ring so it's clearly
 // **distinct from GPS (red circle).** The shape communicates that accuracy is coarse (tens of meters)
 static void drawWigleMarker() {
-  if (!wgValid) return;
-  int32_t px, py;
-  latLonToWorld(wgLat, wgLon, ZREF, &px, &py);
-  const int32_t left = curX() - VW / 2, top = curY() - mapH() / 2;
-  int sx = (int)((px >> (ZREF - zoom)) - left);
-  int sy = (int)((py >> (ZREF - zoom)) - top) + mapTop();
-  const int32_t wsz = worldSizeRef() >> (ZREF - zoom);
-  if (sx < -16) sx += wsz; else if (sx > VW + 16) sx -= wsz;
-  if (sx < -16 || sx > VW + 16 || sy < mapTop() - 16 || sy > mapTop() + mapH() + 16) return;
+  int sx, sy;
+  if (!wgValid || !toScreen(wgLat, wgLon, &sx, &sy)) return;
   const uint16_t cyan = frame.color565(0, 200, 255);
   frame.drawCircle(sx, sy, 7, cyan);       // Large hollow ring = coarse accuracy
   frame.drawCircle(sx, sy, 8, TFT_WHITE);
@@ -554,20 +573,17 @@ struct PlaceLabel { char text[48]; int16_t x, y; int rank; };
 static PlaceLabel gLabels[48];
 static int gNLabels = 0;
 
-// While generating a tile, walk the place layer and write labels to .lbl, **keeping tile-local coordinates.**
+// While generating a tile, walk the place layer and write the labels, **keeping tile-local coordinates.**
 // Record layout: rank(int16 LE) tx(uint16 LE) ty(uint16 LE) nlen(u8) name[nlen].
 // Screen coordinates depend on the display zoom, so they aren't baked in (converted at display time).
 struct LabelFileSink : vtile::Sink {
   File *f;
-  int pendRank; char pendName[48]; bool pendHas;
+  int pendRank; char pendName[48]; bool pendHas, ok;
   bool wantLayer(const char *name) override { return !strcmp(name, "place"); }
   bool wantTags() override { return true; }
   void feature(vtile::GeomType, const vtile::Tags &tags) override {
     pendHas = false;
-    if (!tags.str("name:ja", pendName, sizeof(pendName)) &&
-        !tags.str("name", pendName, sizeof(pendName)) &&
-        !tags.str("name:en", pendName, sizeof(pendName)))
-      return;
+    if (!placeName(tags, gLang, pendName, sizeof(pendName))) return;
     pendRank = (int)tags.num("rank", 100);
     pendHas = true;
   }
@@ -584,8 +600,7 @@ struct LabelFileSink : vtile::Sink {
                       (uint8_t)(tx & 0xFF),   (uint8_t)((tx >> 8) & 0xFF),
                       (uint8_t)(ty & 0xFF),   (uint8_t)((ty >> 8) & 0xFF),
                       (uint8_t)L};
-    f->write(hdr, 7);
-    if (L > 0) f->write((const uint8_t *)pendName, L);
+    ok = ok && f->write(hdr, 7) == 7 && f->write((const uint8_t *)pendName, L) == (size_t)L;
     pendHas = false;
   }
 };
@@ -603,12 +618,22 @@ static void placeAndDrawLabels() {
   frame.setTextDatum(textdatum_t::middle_center);
   struct Box { int x0, y0, x1, y1; };
   Box placed[48]; int np = 0;
+  int mx, my;                                    // the position marker, drawn on top later
+  const bool marker = gpsValid && toScreen(gpsLat, gpsLon, &mx, &my);
   for (int i = 0; i < gNLabels; i++) {
-    const PlaceLabel &L = gLabels[i];
+    PlaceLabel &L = gLabels[i];
     const int tw = frame.textWidth(L.text), th = 16;
+    // Under the marker: step aside, up or down, whichever is nearer
+    if (marker && abs(L.x - mx) < tw / 2 + 8 && abs(L.y - my) < th / 2 + 8) L.y = (int16_t)(my + (L.y > my ? 17 : -17));
+    const int low = mapTop() + mapH() - 1 - (th / 2 + 1);   // lowest line that clears the bottom bar
+    if (L.y > low && L.y - 6 <= low) L.y = (int16_t)low;
+    // Sticking out sideways by up to a quarter: push it in
+    const int out = tw / 2 + 2;
+    if (L.x < out && L.x + tw / 4 >= out) L.x = (int16_t)out;
+    if (L.x > VW - 1 - out && L.x - tw / 4 <= VW - 1 - out) L.x = (int16_t)(VW - 1 - out);
     int x0 = L.x - tw / 2 - 2, y0 = L.y - th / 2 - 1;
     int x1 = L.x + tw / 2 + 2, y1 = L.y + th / 2 + 1;
-    if (x0 < 0 || y0 < mapTop() || x1 >= VW || y1 >= VH) continue;   // Discard labels that overflow the screen
+    if (x0 < 0 || y0 < mapTop() || x1 >= VW || y1 >= mapTop() + mapH()) continue;   // Discard labels that overflow the screen
     bool hit = false;
     for (int k = 0; k < np; k++)
       if (!(placed[k].x0 > x1 || placed[k].x1 < x0 || placed[k].y0 > y1 || placed[k].y1 < y0)) { hit = true; break; }
@@ -628,7 +653,7 @@ static void placeAndDrawLabels() {
 
 // ---- Raster tile cache -----------------------------------------------------
 // Vector rendering is heavy (a few seconds per tile). Draw it **exactly once** and bake RGB565 to SD (.r2),
-// after which it's just upscaled via bilinear interpolation and blitted. Labels are stashed in a separate file (.lbl)
+// after which it's just upscaled via bilinear interpolation and blitted. Labels are stashed in a file per language (.en.lbl)
 // in tile-local coordinates. The resolution used is the largest that fits in the free heap (maxblock ~69KB), i.e. 176px
 // (256px=131KB doesn't fit). It is stored as **logical RGB565**; interpolation happens first, then byte-swap at blit time.
 static const int VT_RASTER = 176;
@@ -715,15 +740,27 @@ static bool ensureTileRaster(int z, int x, int y) {
   SD.remove(rp); SD.rename(tp, rp);
   snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.565", z, x, y);
   SD.remove(tp);                                 // The first version's raster: 62 KB that nothing reads now
-  // Bake labels (.lbl) (place kept in tile-local coordinates)
-  char lp[48]; snprintf(lp, sizeof(lp), "/vtcache/%d/%d/%d.lbl", z, x, y);
-  SD.remove(lp);
-  File lf = SD.open(lp, FILE_WRITE);
-  if (lf) {
-    SdSource lsrc;
-    if (lsrc.open(pbf)) { LabelFileSink s; s.f = &lf; s.pendHas = false; vtile::walk(lsrc, s); lsrc.close(); }
-    lf.close();
-  }
+  snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.lbl", z, x, y);
+  SD.remove(tp);                                 // Its labels: Japanese only
+  return true;
+}
+
+// Bake the labels in the current language if they are not there: 14/14552/6451.en.lbl.
+// One file per language, so switching back costs nothing
+static bool ensureTileLabels(int z, int x, int y, char *lp, size_t n) {
+  snprintf(lp, n, "/vtcache/%d/%d/%d.%s.lbl", z, x, y, gLang);
+  if (SD.exists(lp)) return true;
+  char pbf[40], tp[56];
+  if (!vtileCacheEnsure((uint8_t)z, (uint32_t)x, (uint32_t)y, pbf, sizeof(pbf))) return false;
+  snprintf(tp, sizeof(tp), "%s.tmp", lp);        // renamed when complete, like the raster
+  SdSource src;
+  if (!src.open(pbf)) return false;
+  File f = SD.open(tp, FILE_WRITE);
+  if (!f) { src.close(); return false; }
+  LabelFileSink s; s.f = &f; s.pendHas = false; s.ok = true;
+  vtile::walk(src, s);
+  src.close(); f.close();
+  if (!s.ok || !SD.rename(tp, lp)) { SD.remove(tp); return false; }
   return true;
 }
 
@@ -784,11 +821,12 @@ static void blitTileRaster(uint16_t *fb, int z, int x, int y, int ox, int oy, in
 
 // Read .lbl, convert tile coordinates to screen coordinates, and push into gLabels (on-screen only)
 static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
-  char lp[48]; snprintf(lp, sizeof(lp), "/vtcache/%d/%d/%d.lbl", z, x, y);
+  char lp[52];
+  if (!ensureTileLabels(z, x, y, lp, sizeof(lp))) return;
   File f = SD.open(lp, FILE_READ);
   if (!f) return;
   const int maxN = (int)(sizeof(gLabels) / sizeof(gLabels[0]));
-  while (gNLabels < maxN) {
+  for (;;) {
     uint8_t hdr[7];
     if (f.read(hdr, 7) != 7) break;
     const int16_t rank = (int16_t)(hdr[0] | (hdr[1] << 8));
@@ -798,13 +836,17 @@ static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
     char name[48];
     if (f.read((uint8_t *)name, L) != L) break;
     name[L] = 0;
-    // Older caches hold the neighbours' labels clamped to the edge. Dropping the outermost
-    // unit hides them without regenerating (a real label sits exactly there 1 time in 1000)
-    if (tx <= 0 || tx >= 4095 || ty <= 0 || ty >= 4095) continue;
     const int sx = ox + (int)((long)tx * pxPerTile / 4096);
     const int sy = oy + (int)((long)ty * pxPerTile / 4096);
     if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) continue;
-    PlaceLabel &Lab = gLabels[gNLabels++];
+    int at = gNLabels;
+    if (at < maxN) gNLabels++;
+    else {                                       // full: only in place of a less important one
+      at = 0;
+      for (int i = 1; i < maxN; i++) if (gLabels[i].rank > gLabels[at].rank) at = i;
+      if (gLabels[at].rank <= rank) continue;
+    }
+    PlaceLabel &Lab = gLabels[at];
     snprintf(Lab.text, sizeof(Lab.text), "%s", name);
     Lab.x = (int16_t)sx; Lab.y = (int16_t)sy; Lab.rank = (int)rank;
   }
@@ -1035,6 +1077,25 @@ static int rmTreeSd(const char *path) {
   return n;
 }
 
+static void langCommand(const char *a) {
+  while (*a == ' ') a++;
+  if (langOk(a)) {
+    snprintf(gLang, sizeof(gLang), "%s", a);
+    Preferences p; p.begin("locale", false); p.putString("lang", gLang); p.end();
+  }
+  if (*a && strcmp(a, gLang)) snprintf(exMsg, sizeof(exMsg), "lang: two letters, like en or ja");
+  else snprintf(exMsg, sizeof(exMsg), "lang %s", gLang);
+}
+static void tzCommand(const char *a) {
+  while (*a == ' ') a++;
+  if (*a && !tzParse(a, &gTzMin)) { snprintf(exMsg, sizeof(exMsg), "tz: hours from UTC, like +9 or -3:30"); return; }
+  if (*a) {
+    Preferences p; p.begin("locale", false); p.putInt("tz", gTzMin); p.end();
+    tzApply();
+  }
+  snprintf(exMsg, sizeof(exMsg), "tz UTC%c%d:%02d", gTzMin < 0 ? '-' : '+', abs(gTzMin) / 60, abs(gTzMin) % 60);
+}
+
 // `gps fake ...` and `gps real`, from the keyboard and from serial alike
 static void gpsCommand(const char *a) {
   while (*a == ' ') a++;
@@ -1085,6 +1146,8 @@ static void runEx(const char *raw) {
     case ExCmd::Gps:
       gpsCommand(name + 3);
       break;
+    case ExCmd::Lang: langCommand(name + 4); break;
+    case ExCmd::Tz:   tzCommand(name + 2); break;
     case ExCmd::Gpx:
       // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
       if (trackLogging) trackStop();
@@ -1534,13 +1597,13 @@ static void render() {
                    gpsTrusted() ? '@' : '!', gpsSatsUsed);
         frame.drawString(t, 2, 3);
       }
-      // Right edge: clock (JST). Shown once obtained via NTP or, eventually, GPS
+      // Right edge: clock (`:tz`; marked UTC until it is set). Shown once obtained via NTP or, eventually, GPS
       if (timeIsValid()) {
         const time_t now = time(nullptr);
         struct tm lt;
         localtime_r(&now, &lt);
-        char clk[8];
-        snprintf(clk, sizeof(clk), "%02d:%02d", lt.tm_hour, lt.tm_min);
+        char clk[12];
+        snprintf(clk, sizeof(clk), "%02d:%02d%s", lt.tm_hour, lt.tm_min, gTzMin ? "" : " UTC");
         frame.drawString(clk, VW - frame.textWidth(clk) - 2, 3);
       }
     }
@@ -2213,10 +2276,7 @@ void setup() {
     p.end();
   }
 
-  // The clock is shown in JST. configTime() sets this too, but only once Wi-Fi is
-  // up, and off the grid the time comes from GPS: the clock then read 9 hours early
-  setenv("TZ", "JST-9", 1);
-  tzset();
+  localeLoad();                       // Before Wi-Fi: off the grid the time comes from GPS
 
   WiFi.onEvent(onWifiEvent);          // Captures the disconnect reason
   Serial.begin(115200);

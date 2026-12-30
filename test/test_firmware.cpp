@@ -337,10 +337,10 @@ static void gpsDetected() {
 }
 static void gpsAbsent() { boot(); EQ(gpsBaud, 0); EQ(topBarH(), 0); }
 static void clockFromGps() {
-  boot(); OK(!timeIsValid());
+  boot(); OK(!timeIsValid()); ex("tz +9"); OK(onScreen("tz UTC+9:00"));
   cmd("gps feed " + nmea("GNRMC,234420.00,A,3539.0,N,13945.0,E,0.1,,010826,,,A"));
   EQ(fake::unixNow(), 1785627860); OK(timeIsValid());
-  type("r"); OK(onScreen("08:44"));                            // shown in JST
+  type("r"); OK(onScreen("08:44"));                            // in the chosen zone
   cmd("gps feed " + nmea("GNRMC,111111.00,A,3539.0,N,13945.0,E,0.1,,010130,,,A"));
   EQ(fake::unixNow(), 1785627860);                             // a clock that is already set is left alone
 }
@@ -348,7 +348,10 @@ static void clockFromGps() {
 static void clockFromGpsWithoutWifi() {
   boot(true, false); type("`");
   cmd("gps feed " + nmea("GNRMC,234420.00,A,3539.0,N,13945.0,E,0.1,,010826,,,A"));
-  type("r"); OK(onScreen("08:44"));
+  type("r"); OK(onScreen("23:44 UTC"));                        // nobody has said where we are
+  ex("tz -3:30"); OK(onScreen("20:14")); OK(!onScreen("20:14 UTC"));
+  ex("tz soon"); OK(onScreen("tz: hours from UTC")); type("r"); OK(onScreen("20:14"));
+  gTzMin = 0; localeLoad(); EQ(gTzMin, -210);                  // kept over a restart
 }
 static void fakeGpsIgnoresRealOne() {
   boot(); cmd("center 10 20"); cmd("gps fake 6"); EQ(gpsFixQ, 6);
@@ -500,7 +503,7 @@ static const uint16_t WATER = vtRgb(0x9C, 0xC2, 0xE5);
 static std::string worldTile() {
   mk::Layer w("water"), p("place");
   w.rect(0, 0, 2048, 4096);                                    // the western half is sea
-  p.add(mk::POINT, {{{3000, 2048}}}, {{"name", mk::Layer::str("Plain")}, {"name:ja", mk::Layer::str("東京")}, {"rank", mk::Layer::integer(1)}});
+  p.add(mk::POINT, {{{3000, 2048}}}, {{"name", mk::Layer::str("Plain")}, {"name:ja", mk::Layer::str("東京")}, {"name:en", mk::Layer::str("Tōkyō")}, {"rank", mk::Layer::integer(1)}});
   p.add(mk::POINT, {{{3010, 2050}}}, {{"name", mk::Layer::str("Hidden")}, {"rank", mk::Layer::integer(9)}});
   return mk::tile({p, w});
 }
@@ -524,7 +527,11 @@ static void vectorDraws() {
   OK(fake::card.has("/vtcache/3/4/4.r2")); EQ(fake::card.nodes["/vtcache/3/4/4.r2"]->size(), 176 * 176 * 2);
   OK(!fake::card.has("/vtcache/3/4/4.565"));                   // what an older firmware baked is replaced
   wx18 += 187 << 15; wy18 += 128 << 15; dirty = true; settle();   // bring a label into view
-  OK(onScreen("東京")); OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
+  OK(onScreen("Tokyo")); OK(!onScreen("東京"));                 // English unless told otherwise
+  ex("lang ja"); OK(onScreen("東京")); OK(!onScreen("Tokyo"));
+  ex("lang japanese"); OK(onScreen("lang: two letters")); OK(onScreen("東京"));
+  ex("lang fr"); OK(onScreen("Tokyo")); ex("lang ja"); snprintf(gLang, sizeof(gLang), "en"); localeLoad(); EQS(gLang, "ja");
+  OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
 }
 static void vectorCacheIsReused() {
   fake::card.put("/map.pmtiles", world(2, worldTile()));
@@ -599,7 +606,7 @@ static void longLabelIsCutBetweenCharacters() {
   mk::Layer p("place"); p.add(mk::POINT, {{{2048, 2048}}}, {{"name", mk::Layer::str(name)}, {"rank", mk::Layer::integer(1)}});
   fake::card.put("/map.pmtiles", world(0, mk::tile({p})));
   boot(true, false); type("`"); zoom = 0; cmd("center 0 0");
-  const std::string lbl = fake::card.get("/vtcache/0/0/0.lbl");
+  const std::string lbl = fake::card.get("/vtcache/0/0/0.en.lbl");
   OK(lbl.size() > 7); EQ((lbl.size() - 7) % 3, 0); EQ((uint8_t)lbl[6], lbl.size() - 7);
 }
 
@@ -613,14 +620,32 @@ static void labelsOfNeighbouringTiles() {
   p.add(mk::POINT, {{{2048, 1024}}}, {{"name", mk::Layer::str("Here")}, {"rank", mk::Layer::integer(9)}});
   fake::card.put("/map.pmtiles", world(1, mk::tile({p})));
   boot(true, false); type("`"); zoom = 1; cmd("center 0 0"); type("l");
-  const std::string lbl = fake::card.get("/vtcache/1/1/0.lbl");
+  const std::string lbl = fake::card.get("/vtcache/1/1/0.en.lbl");
   OK(contains(lbl, "Here")); OK(!contains(lbl, "Else"));
-  // Caches written before this was fixed hold them clamped to the edge
-  for (const char *name : {"/vtcache/1/0/0.lbl", "/vtcache/1/1/0.lbl", "/vtcache/1/0/1.lbl", "/vtcache/1/1/1.lbl"})
-    fake::card.put(name, std::string("\x01\0\0\0\0\x08\x05Stale\x01\0\xff\x0f\0\x08\x05Stale\x02\0\0\x08\0\x08\x05" "Valid", 36));
-  bool valid = false;
-  for (int32_t dx : {-64, 64, 128}) { cmd("center 0 0"); wx18 += dx * (1 << 17); wy18 -= 128 << 17; dirty = true; settle(); OK(!onScreen("Stale")); valid |= onScreen("Valid"); }
-  OK(valid);
+}
+// More places than can be held at once: the important ones win, wherever they are stored.
+static void labelsKeepTheImportant() {
+  mk::Layer p("place");
+  for (int i = 0; i < 100; i++)
+    p.add(mk::POINT, {{{1500 + i % 10 * 100, 1500 + i / 10 * 80}}}, {{"name", mk::Layer::str("P" + std::to_string(100 - i) + "!")}, {"rank", mk::Layer::integer((uint64_t)(100 - i))}});
+  fake::card.put("/map.pmtiles", world(1, mk::tile({p})));
+  boot(true, false); type("`"); zoom = 0; cmd("center 0 0"); OK(onScreen("P1!"));
+}
+// Labels stay readable: not under the marker, and not lost for a few pixels at the edge.
+static void labelsMakeWay() {
+  mk::Layer p("place");
+  p.add(mk::POINT, {{{2048, 2060}}}, {{"name", mk::Layer::str("Under")}, {"rank", mk::Layer::integer(1)}});
+  p.add(mk::POINT, {{{2048 - 1400, 1500}}}, {{"name", mk::Layer::str("AtTheEdge")}, {"rank", mk::Layer::integer(2)}});
+  p.add(mk::POINT, {{{3000, 2048 + 52 * 16}}}, {{"name", mk::Layer::str("Low")}, {"rank", mk::Layer::integer(3)}});
+  fake::card.put("/map.pmtiles", world(0, mk::tile({p})));
+  boot(true, false); type("`"); zoom = 0; cmd("center 0 0"); ex("gps fake 0 0");
+  for (auto &t : fake::shown) if (t.color == TFT_BLACK) OK(t.y + 8 < mapTop() + mapH());   // nor behind the bottom bar
+  int sx, sy; OK(toScreen(0, 0, &sx, &sy)); int under = 0, edge = 0;
+  for (auto &t : fake::shown) {
+    if (t.s == "Under" && t.color == TFT_BLACK) { under++; OK(abs(t.y - sy) >= 15); EQ(t.x, 120); }
+    if (t.s == "AtTheEdge" && t.color == TFT_BLACK) { edge++; EQ(t.x, 9 * 8 / 2 + 2); }
+  }
+  EQ(under, 1); EQ(edge, 1);
 }
 // The board cannot hold a TLS session. The fake one asks for what mbedTLS does,
 // from a heap that must stay untouched so that Wi-Fi can go on receiving.
@@ -698,7 +723,7 @@ int main() {
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
   RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
-  RUN(labelsOfNeighbouringTiles); RUN(tlsStaysOffTheHeap);
+  RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);
   for (seed = 1; seed <= 12; seed++) scenario("monkey", monkey);
   printf("  [info] %d scenarios\n", scenarios);

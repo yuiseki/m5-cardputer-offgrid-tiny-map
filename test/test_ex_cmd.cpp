@@ -30,6 +30,7 @@ int main() {
   const char *trimmed = nullptr;
   ok("gps", parseExCmd("gps") == ExCmd::Gps);
   ok("gps with arguments", parseExCmd(" gps fake 1 2", &trimmed) == ExCmd::Gps && !strcmp(trimmed, "gps fake 1 2"));
+  ok("lang, tz", parseExCmd("lang ja") == ExCmd::Lang && parseExCmd("tz") == ExCmd::Tz && parseExCmd("tzx") == ExCmd::Unknown);
   ok("gpsx is unknown", parseExCmd("gpsx") == ExCmd::Unknown);
   ok("unknown cmd", parseExCmd("  foobar", &trimmed) == ExCmd::Unknown);
   ok("trimmed output", trimmed != nullptr && strcmp(trimmed, "foobar") == 0);
