@@ -4,31 +4,47 @@
 
 ![Cover](images/cover.png)
 
-An offline map browser for the M5Stack Cardputer. It renders vector tiles
-directly from a `planet.pmtiles` file on the microSD card, so drawing the map
-needs no network at all. You pan and zoom with vim style keys, and the device
-shows its own position from a GPS receiver.
+All of OpenStreetMap, on a microSD card, in a computer that fits in your palm.
+No phone, no signal, no server: the Cardputer reads vector tiles from the card and
+draws the map itself, anywhere on Earth, with the radio switched off.
 
-Because the map needs no radio, the Wi-Fi stays free for something else. The
-Cardputer can hold a GPS fix and scan for Wi-Fi positioning at the same time,
-while the map keeps working off the grid.
+## From the whole world to one airport
 
-For the story of how it was built, including the streaming architecture and the
-bugs that only appeared at planet scale, see [HACKSTER.md](HACKSTER.md).
+| ![The world at zoom 0](images/zoom-world.png)<br>**The world**, zoom 0 | ![Japan at zoom 4](images/zoom-country.png)<br>**The country**, zoom 4 |
+|:---:|:---:|
+| ![Greater Tokyo at zoom 8](images/zoom-region.png)<br>**The region**, zoom 8 | ![Haneda Airport at zoom 12](images/zoom-airport.png)<br>**The neighbourhood**, zoom 12 |
 
-## Features
+Real frames from the device, enlarged three times. The red dot is the position,
+simulated here at Haneda Airport with `:gps fake haneda`, which is why the top bar
+says `sim`. With a GPS receiver attached it says `gps`, and the dot is where you are.
 
-* Offline vector map rendered on the device from OpenStreetMap based
-  `planet.pmtiles`, zoom 0 through 14, with no network needed to draw.
-* Streaming everything: no PSRAM, so no full map tile is ever held in RAM.
-* Rendered tiles are cached to the card as RGB565, so panning is fast after the
-  first visit.
-* vim style keyboard controls.
-* GPS position from an ATGM336H, which also sets the clock with no network.
-* Optional online raster tile mode, with a switchable list of tile sources.
-* Optional WiGLE Wi-Fi positioning for indoor use where GPS cannot fix.
-* Continuous Wi-Fi scanning, so the device can contribute to WiGLE while the map
-  draws from the card.
+## Why it is fun
+
+* **The planet is in there.** One 78 GiB `planet.pmtiles` on a 128 GB card, zoom 0
+  through 14, enlarged up to 18.
+* **It runs in almost nothing.** The ESP32-S3 here has no PSRAM, and about 30 KB of
+  heap is free while the map runs. Every stage streams, and no map tile is ever held
+  whole in RAM.
+* **It is a real keyboard, so it is vim.** `hjkl` to pan, `zo` and `zc` to zoom, `gg`
+  to go to where you are, `:` for commands.
+* **It knows where it is.** GPS outdoors, which also sets the clock. Indoors,
+  `:wigle` estimates the position from nearby Wi-Fi access points.
+* **It gets faster as you use it.** Each tile is drawn once and kept on the card.
+* **It goes online if you want it to.** Raster tiles over Wi-Fi from a list of
+  servers you can edit, also kept on the card.
+* **It is tested without the hardware.** The whole firmware boots on a PC against
+  stand-ins for the screen, the keyboard, the card and the network.
+
+For the story of how it was built, and the bugs that only appeared at planet scale,
+see [HACKSTER.md](HACKSTER.md).
+
+## Quick start
+
+1. Flash the firmware with [PlatformIO](https://platformio.org/): `pio run -t upload`.
+2. Insert a FAT32 microSD card. With Wi-Fi configured (`:wifi`) and no map data on the
+   card, you can already browse online maps.
+3. For the offline planet, [prepare the card](#preparing-the-microsd).
+4. No GPS receiver? Try `:gps fake tokyo-tower`, then `gg`, then `zo` a few times.
 
 ## Hardware
 
@@ -44,27 +60,32 @@ The map itself needs only the Cardputer and a card. GPS needs the LoRa cap.
 The keys follow vim, because the Cardputer has a real keyboard and `wasd` does
 not form a usable cross on its key matrix.
 
-* `h` `j` `k` `l` pan the map.
-* `zo` and `zc` zoom in and out.
-* `zz` or `gg` jump to the current GPS position.
-* `zi` toggles the information bar.
-* `r` redraws.
-* `Enter` sends a screenshot over serial.
-* `:` opens the command line in the bottom bar. Type a command and press Enter.
+| Key | What it does |
+|---|---|
+| `h` `j` `k` `l` | Pan |
+| `zo` / `zc`, or `=` / `-` | Zoom in / out |
+| `gg` or `zz` | Go to the current position |
+| `zi` | Show or hide the information bars |
+| `r` | Redraw |
+| `Enter` | Send a screenshot over serial |
+| `esc` | Turn the screen off; any key turns it back on |
+| `:` | Open the command line |
 
-Both `z` and `g` are prefixes that wait for the next key, exactly as in vim, so
-neither is bound to a single action on its own.
+`z` and `g` are prefixes that wait for the next key, exactly as in vim.
 
-Command line entries (type after `:`):
-
-* `:maps` choose the online raster tile source.
-* `:maps-reset` restore the default tile source list.
-* `:wifi` open the on device Wi-Fi setup screen.
-* `:wigle` run WiGLE Wi-Fi positioning.
-* `:log` start or stop a GPS track log; `:gpx` convert the last log to GPX.
-* `:ss` save a screenshot to the card.
-* `:vtclear` clear the rendered tile cache (use after changing the renderer).
-* `:intro` show attribution and license.
+| Command | What it does |
+|---|---|
+| `:vmap` | Switch between the offline vector map and online raster tiles |
+| `:maps` | Choose the online tile source |
+| `:maps-reset` | Restore the default list of tile sources |
+| `:wifi` | Set up Wi-Fi on the device |
+| `:wigle` | Estimate the position from Wi-Fi access points |
+| `:gps fake <place>` | [Simulate a position](#simulating-a-position); `:gps real` ends it |
+| `:log` | Start or stop a GPS track log |
+| `:gpx` | Convert the last track log to GPX |
+| `:ss` | Save a screenshot to the card |
+| `:vtclear` | Clear the rendered tile cache |
+| `:intro` | Show attribution and license |
 
 The device boots at zoom 0 over latitude 0, longitude 0, showing the whole
 world, and you fly in from there.
@@ -107,9 +128,7 @@ the repository, and without it the tests say so and run the synthetic cases only
 
 ### Formatting the card
 
-The card must be FAT32. That is not a preference: the Arduino SD library mounts
-FAT12/16/32 only, and the raster tile path hands `fs::File` to
-`M5.Display.drawPng()`, so exFAT would drag the firmware along with it. Cards
+The card must be FAT32, because the Arduino SD library mounts FAT12/16/32 only. Cards
 above 32 GB ship exFAT from the factory, so a 128 GB card almost always has to be
 reformatted before it can be used here.
 
@@ -211,10 +230,34 @@ so the clock is set with no network and timestamps are correct off the grid. The
 raw position is smoothed before display to reduce jitter, and the marker is
 drawn in a different colour when the fix cannot be trusted.
 
+### Simulating a position
+
+For a demo, a screenshot, or trying the map at your desk:
+
+```
+:gps fake tokyo-tower       a named place: tokyo-station, tokyo-tower, haneda
+:gps fake 48.8584 2.2945    any latitude and longitude
+:gps fake                   the centre of the map
+:gps real                   back to the receiver
+```
+
+It only moves the marker, like a real fix; `gg` goes there. While it is on, the top
+bar says `sim` instead of `gps`, and nothing is written to the track log.
+
 ## Screenshots
 
 Press `Enter` on the device to send the current frame over serial as an image,
-or use `:ss` to save it to the card. Some sample captures are in `docs/`.
+or use `:ss` to save it to the card.
+
+Everything a key does can also be done over serial, one line at a time, which is
+how the pictures at the top were taken without touching the device:
+
+```
+:gps fake haneda
+key gg
+key ====
+esprec shot
+```
 
 ## Data path
 
