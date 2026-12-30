@@ -123,12 +123,12 @@ static void fillRings(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, con
 }
 
 // ---- Color palette (matches cj-maplibre-embedded's Style, logical RGB565) ----------------
-struct FeatStyle { uint16_t color; bool line; int radius; };
+struct FeatStyle { uint16_t color; bool line; int radius; };   // radius < 0: not drawn
 
 static bool eq(const char *a, const char *b) { return a && !strcmp(a, b); }
 
 // (layer name, class) -> color, line-or-fill, line width. over affects road thickness
-static FeatStyle styleFor(const char *layer, const char *cls, int over) {
+static FeatStyle styleFor(const char *layer, const char *cls, int over, int zoom) {
   const int roadW = over > 0 ? 1 : 0;
   if (eq(layer, "water"))    return {vtRgb(0x9C, 0xC2, 0xE5), false, 0};
   if (eq(layer, "waterway")) return {vtRgb(0x9C, 0xC2, 0xE5), true, 0};
@@ -150,6 +150,15 @@ static FeatStyle styleFor(const char *layer, const char *cls, int over) {
     return {vtRgb(0xE8, 0xE4, 0xDE), false, 0};                    // residential-ish
   }
   if (eq(layer, "park"))     return {vtRgb(0xC8, 0xE0, 0xB2), false, 0};
+  if (eq(layer, "transportation") && eq(cls, "ferry"))
+    return {vtRgb(0xC4, 0xDC, 0xF0), true, zoom < 10 ? -1 : 0};
+  if (eq(layer, "transportation") && zoom < 12) {
+    if (eq(cls, "motorway")) return {vtRgb(0xF5, 0xC8, 0x6B), true, zoom < 5 ? -1 : zoom < 10 ? 0 : 1};
+    if (eq(cls, "trunk"))   return {vtRgb(0xF8, 0xD8, 0x8A), true, zoom < 8 ? -1 : 0};
+    if (eq(cls, "primary")) return {vtRgb(0xF8, 0xD8, 0x8A), true, zoom < 9 ? -1 : 0};
+    if (eq(cls, "rail") || eq(cls, "transit")) return {vtRgb(0xB0, 0xB0, 0xB8), true, zoom < 10 ? -1 : 0};
+    return {vtRgb(0xFF, 0xFF, 0xFF), true, zoom < 10 ? -1 : 0};
+  }
   if (eq(layer, "transportation")) {
     if (eq(cls, "motorway") || eq(cls, "trunk") || eq(cls, "primary"))
       return {vtRgb(0xF5, 0xC8, 0x6B), true, roadW + 1};          // major roads = yellow, thicker
@@ -229,13 +238,15 @@ struct VtSink : vtile::Sink {
   void feature(vtile::GeomType, const vtile::Tags &tags) override {
     flushFill();                                 // this fills the previous feature (cur is still the old one here)
     char cls[24];
-    cur = styleFor(layer, tags.str("class", cls, sizeof(cls)) ? cls : nullptr, r->over_);
+    cur = styleFor(layer, tags.str("class", cls, sizeof(cls)) ? cls : nullptr, r->over_, r->zoom_);
+    if (r->zoom_ < 10 && !strcmp(layer, "boundary") && tags.num("maritime", 0)) cur.radius = -1;
     if (r->swap_) cur.color = (uint16_t)((cur.color << 8) | (cur.color >> 8));
   }
   void endLayer() override { flushFill(); }
+  int resolution() override { return (int)(0.5f / r->scale_); }   // half a pixel
 
   void part(const vtile::Pt *pts, int n, vtile::GeomType, bool) override {
-    if (n < 2) return;
+    if (n < 2 || cur.radius < 0) return;
     if (cur.line) {                              // lines have no holes, so draw immediately
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
       for (int i = 0; i < m; i++) {

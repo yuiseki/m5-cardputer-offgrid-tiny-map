@@ -57,6 +57,10 @@ struct Sink {
   // One part of the geometry (a line or a ring). closed=true means a polygon ring
   virtual void part(const Pt *pts, int n, GeomType type, bool closed) = 0;
   virtual void endLayer() {}
+  // Polygon points closer than this to the previous one, in tile units, are left out.
+  // A coastline has more points than VTILE_MAX_RING (Tokyo Bay at z6 and z7), and
+  // cutting it short lost the sea; at raster resolution most of them share a pixel
+  virtual int resolution() { return 0; }
 };
 
 // Walks the tile. True once fully read. Never crashes on a corrupted tile (stops wherever it can still read)

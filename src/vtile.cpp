@@ -104,6 +104,7 @@ static void geometry(Cursor &c, size_t gbeg, size_t gend, GeomType type, Sink &s
   static Pt ring[VTILE_MAX_RING];
   int n = 0;
   uint32_t x = 0, y = 0;                             // unsigned: corrupt deltas wrap instead of overflowing
+  const int64_t res = type == GeomType::Polygon ? sink.resolution() : 0;
   c.seek(gbeg);
   while (c.tell() < gend) {
     const uint32_t cmdInt = (uint32_t)c.varint();
@@ -124,6 +125,10 @@ static void geometry(Cursor &c, size_t gbeg, size_t gend, GeomType type, Sink &s
       for (uint32_t k = 0; k < count && c.tell() < gend; k++) {   // count is up to 2^29 in a corrupt tile
         x += (uint32_t)zz((uint32_t)c.varint());
         y += (uint32_t)zz((uint32_t)c.varint());
+        if (n > 0 && res > 0) {
+          const int64_t dx = (int64_t)(int32_t)x - ring[n - 1].x, dy = (int64_t)(int32_t)y - ring[n - 1].y;
+          if (dx < res && dx > -res && dy < res && dy > -res) continue;
+        }
         if (n < VTILE_MAX_RING) ring[n++] = {(int32_t)x, (int32_t)y};
       }
     } else if (op == 7) {                            // ClosePath

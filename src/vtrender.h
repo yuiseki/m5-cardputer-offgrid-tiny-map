@@ -32,6 +32,10 @@ class VtRender {
   // Overzoom level (affects line width for roads, etc.)
   void setOverzoom(int over) { over_ = over; }
 
+  // The tile's own zoom. Below 12 roads are thinner and fewer, and below 10 ferry
+  // routes and sea borders are left out: a tile covers a country in 176 pixels there
+  void setZoom(int z) { zoom_ = z; }
+
   // **Draws one layer, colored by the class tag.** Call order is paint order
   void renderLayer(ByteSource &src, const char *layerName);
 
@@ -67,6 +71,7 @@ class VtRender {
   int offx_, offy_;
   bool swap_ = false;
   int over_ = 0;
+  int zoom_ = 14;
   uint8_t *prio_ = nullptr;   // optional, w_*h_ bytes; see setPriorityPlane
   uint8_t curPrio_ = 0;       // priority of the layer being drawn
   friend struct VtSink;
