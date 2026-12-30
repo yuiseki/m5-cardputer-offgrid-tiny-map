@@ -1,25 +1,30 @@
 #!/bin/bash
-# Build the merged image for M5Burner.
+# Build the two images a release carries:
 #
-# **What M5Burner distributes is a merged image starting at 0x0** (confirmed by
+#   CardputerMaps-VERSION-full.bin     flashed at 0x0, for a device without this firmware
+#   CardputerMaps-VERSION-update.bin   flashed at 0x10000, keeps the settings
+#
+# **What M5Burner distributes is also a merged image starting at 0x0** (confirmed by
 # inspecting the official image: it starts with 0xE9, the ESP image magic for a
 # bootloader). PlatformIO's build is just the app on its own starting at 0x10000,
 # so it can't be distributed as-is.
 #
-# **The nvs region (0x9000) is intentionally excluded.** Leaving it out means
-# updates don't wipe the user's Wi-Fi settings (Meshtastic's spiffs is likewise left untouched).
+# **The full image erases the settings.** The nvs region (0x9000) is not given to
+# merge-bin, but a single file from 0x0 has no holes: the gap is filled with 0xFF, and
+# flashing it wipes the saved Wi-Fi networks. That is what the update image is for.
 set -euo pipefail
 
 PROJ="$(cd "$(dirname "$0")/.." && pwd)"
 ENV=cardputer-adv
 BUILD="$PROJ/.pio/build/$ENV"
-PIO="${PIO:-$HOME/.venv-pio/bin/pio}"
-ESPTOOL="${ESPTOOL:-$HOME/.venv-esptool/bin/esptool}"
+PIO="${PIO:-$HOME/.platformio/penv/bin/pio}"
+ESPTOOL="${ESPTOOL:-$HOME/.platformio/penv/bin/esptool}"
 BOOT_APP0="$(find "$HOME/.platformio/packages/framework-arduinoespressif32" \
              -name boot_app0.bin 2>/dev/null | head -1)"
 
 VER="$(grep -oP '#define APP_VER_STR "\K[^"]+' "$PROJ/src/main.cpp")"
-OUT="$PROJ/firmware/CardputerMaps-$VER.bin"
+OUT="$PROJ/firmware/CardputerMaps-$VER-full.bin"
+UPD="$PROJ/firmware/CardputerMaps-$VER-update.bin"
 
 echo "== build =="
 "$PIO" run -d "$PROJ" -e "$ENV"
@@ -52,7 +57,9 @@ echo "== merge =="
   0xe000  "$BOOT_APP0" \
   0x10000 "$BUILD/firmware.bin"
 
+cp "$BUILD/firmware.bin" "$UPD"
+
 echo "== result =="
-ls -l "$OUT" | awk '{print "  "$5" bytes  "$9}'
+ls -l "$OUT" "$UPD" | awk '{print "  "$5" bytes  "$9}'
 python3 "$PROJ/tools/check-header.py" "$BUILD/bootloader.bin" "$OUT"
-sha256sum "$OUT" | sed 's/^/  sha256 /'
+(cd "$PROJ/firmware" && sha256sum "${OUT##*/}" "${UPD##*/}") | sed 's/^/  sha256 /'

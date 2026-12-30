@@ -102,7 +102,7 @@ static void passwordsStayPrivate() {
 static void rasterCache() {
   boot(); tick(1);
   OK(lastDrawn > 0); EQ(lastFailed, 0); EQ(lastFromNet, lastDrawn);
-  EQS(fake::requests[0].userAgent, "CardputerMaps/0.1.0 (+https://github.com/yuiseki/m5-cardputer-offgrid-tiny-map)");
+  EQS(fake::requests[0].userAgent, "CardputerMaps/" APP_VER_STR " (+https://github.com/yuiseki/m5-cardputer-offgrid-tiny-map)");
   OK(fake::requests[0].tls);
   const size_t asked = fake::requests.size();
   type("r");

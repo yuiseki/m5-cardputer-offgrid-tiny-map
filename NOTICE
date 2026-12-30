@@ -17,7 +17,11 @@ License (ODbL) 1.0.
 This application renders that data in two ways. Offline, it draws vector tiles
 from a PMTiles archive (built through the OpenMapTiles schema) that the user
 supplies on the SD card. Online, it can fetch raster tiles from third-party
-services. In neither case is map data redistributed with this software.
+services. In neither case is map data included in this software.
+
+The small world map that the README links to (zoom 0 to 8) is a cut of such an
+archive, produced from OpenStreetMap data with Planetiler and the OpenMapTiles
+schema. © OpenMapTiles, © OpenStreetMap contributors, ODbL 1.0.
 
 Tile schema: OpenMapTiles. Tile archive format: PMTiles.
 

@@ -48,15 +48,46 @@ see [HACKSTER.md](HACKSTER.md).
 
 ## Quick start
 
-1. Flash the firmware with [PlatformIO](https://platformio.org/): `pio run -t upload`.
-2. Insert a FAT32 microSD card. With Wi-Fi configured (`:wifi`) and no map data on the
-   card, you can already browse online maps.
-3. For the offline planet, [prepare the card](#preparing-the-microsd).
+### 1. Dip a toe in: the world to zoom 8
+
+No compiler, no splitting. One firmware file, one map file, any FAT32 card with 1 GB
+free. Cards up to 32 GB normally come as FAT32.
+
+1. Download `CardputerMaps-VERSION-full.bin` from the
+   [latest release](https://github.com/yuiseki/m5-cardputer-offgrid-tiny-map/releases/latest)
+   and flash it at address `0x0`. This replaces the firmware on the device, along with
+   its saved settings:
+
+   ```sh
+   pip install esptool
+   esptool --chip esp32s3 write-flash 0x0 CardputerMaps-VERSION-full.bin
+   ```
+
+   If no serial port shows up, hold the `G0` button while plugging in the USB cable.
+2. Download [map.pmtiles](https://z.yuiseki.net/static/cardputer-adv/planet-z0-8/map.pmtiles)
+   (681 MB) and copy it to the top of the card, under that name.
+   © [OpenMapTiles](https://openmaptiles.org/), © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+3. Insert the card with the power off, and switch on. The whole world is there.
 4. No GPS receiver? Try `:gps fake tokyo-tower`, then `gg`, then `zo` a few times.
+
+Countries, cities and main roads are sharp down to zoom 8. Closer in, the last zoom is
+enlarged, and the screen says `map data ends at zoom 8`.
+
+To update later, flash `CardputerMaps-VERSION-update.bin` at `0x10000` instead. That
+keeps your settings.
+
+### 2. Fall in: the whole planet to zoom 14
+
+Every street on Earth, 78 GiB, on a 128 GB card, drawn by a microcontroller. This is what
+the project is for, and it takes an evening: see
+[Preparing the microSD](#preparing-the-microsd).
+
+There is a middle way too. A map of [just your own region](#only-your-own-region) goes
+down to zoom 14 in a few hundred megabytes.
 
 ## Hardware
 
-* M5Stack Cardputer (M5Stamp S3A, an ESP32-S3, with **no PSRAM**).
+* M5Stack Cardputer ADV (M5Stamp S3A, an ESP32-S3, with **no PSRAM**).
 * A 240 x 135 LCD and a built in keyboard.
 * A microSD card, formatted FAT32 (see [Formatting the card](#formatting-the-card)). 128 GB holds the full planet.
 * A Cap LoRa-1262 module carrying an ATGM336H GNSS receiver, for position.
@@ -161,9 +192,10 @@ Linux only. On macOS use Disk Utility, or `diskutil eraseDisk FAT32 CARDPUTER
 ### Offline vector map (planet.pmtiles)
 
 You need a planet basemap in PMTiles form, built from OpenStreetMap through the
-OpenMapTiles schema, covering zoom 0 through 14. It is about 78 GiB. Obtain or
-build it according to that project's instructions and licensing; this repository
-does not redistribute the data.
+OpenMapTiles schema, covering zoom 0 through 14. It is about 78 GiB.
+[Planetiler](https://github.com/onthegomap/planetiler) builds one from OpenStreetMap
+data; follow its instructions and the data's licensing. Only the small zoom 0 to 8 map
+is offered for download here.
 
 FAT32 cannot hold a single file of 4 GiB or more, so the archive is split into
 2 GiB pieces named `map.pmtiles.000`, `map.pmtiles.001`, and so on. The firmware
@@ -208,6 +240,20 @@ place: labels use a font built into the firmware.
 
 The first view of a new area is slow, because the tile is inflated and rendered
 before it is cached. Every later visit reads the cache and is fast.
+
+### Only your own region
+
+An archive smaller than 4 GiB needs no splitting: copy it to the card as `map.pmtiles`.
+Planetiler can build a single country or region, and the
+[pmtiles](https://github.com/protomaps/go-pmtiles) tool cuts one out of a larger archive:
+
+```sh
+pmtiles extract planet.pmtiles map.pmtiles --bbox=138.9,34.9,140.9,36.3   # around Tokyo, 252 MB
+pmtiles extract planet.pmtiles map.pmtiles --maxzoom=8                    # the world, 681 MB
+```
+
+When you change the map on a card you already used, run `:vtclear` so that tiles drawn
+from the old one are not shown.
 
 ### Online raster tiles (optional)
 
