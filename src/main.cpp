@@ -785,7 +785,7 @@ static void blitTileRaster(uint16_t *fb, int z, int x, int y, int ox, int oy, in
     int x0 = ox < 0 ? 0 : ox, x1 = ox + pxPerTile; if (x1 > VW) x1 = VW;
     // Holds (xx-ox)*VT_RASTER/pxPerTile with 8-bit fraction (rfx8 = actual coordinate*256)
     for (int yy = y0; yy < y1; yy++) {
-      long rfy8 = (long)(yy - oy) * (VT_RASTER << 8) / pxPerTile;
+      int rfy8 = (int)((int64_t)(yy - oy) * (VT_RASTER << 8) / pxPerTile);   // 64 bits: deep overzoom
       int ry0 = (int)(rfy8 >> 8), fy = (int)(rfy8 & 0xFF);
       if (ry0 < 0) { ry0 = 0; fy = 0; }
       int ry1 = ry0 + 1; if (ry1 >= VT_RASTER) { ry1 = VT_RASTER - 1; if (ry0 >= VT_RASTER) ry0 = VT_RASTER - 1; }
@@ -799,7 +799,7 @@ static void blitTileRaster(uint16_t *fb, int z, int x, int y, int ox, int oy, in
       const uint16_t *r1 = bufB;
       uint16_t *dr = fb + (size_t)yy * VW;
       for (int xx = x0; xx < x1; xx++) {
-        long rfx8 = (long)(xx - ox) * (VT_RASTER << 8) / pxPerTile;
+        int rfx8 = (int)((int64_t)(xx - ox) * (VT_RASTER << 8) / pxPerTile);
         int rx0 = (int)(rfx8 >> 8), fx = (int)(rfx8 & 0xFF);
         if (rx0 < 0) { rx0 = 0; fx = 0; }
         int rx1 = rx0 + 1; if (rx1 >= VT_RASTER) { rx1 = VT_RASTER - 1; if (rx0 >= VT_RASTER) rx0 = VT_RASTER - 1; }
@@ -837,8 +837,8 @@ static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
     char name[48];
     if (f.read((uint8_t *)name, L) != L) break;
     name[L] = 0;
-    const int sx = ox + (int)((long)tx * pxPerTile / 4096);
-    const int sy = oy + (int)((long)ty * pxPerTile / 4096);
+    const int sx = ox + (int)((int64_t)tx * pxPerTile / 4096);
+    const int sy = oy + (int)((int64_t)ty * pxPerTile / 4096);
     if (sx < 0 || sx >= VW || sy < 0 || sy >= VH) continue;
     int at = gNLabels;
     if (at < maxN) gNLabels++;
@@ -854,10 +854,24 @@ static void loadTileLabels(int z, int x, int y, int ox, int oy, int pxPerTile) {
   f.close();
 }
 
+// The deepest zoom in /map.pmtiles: 14 for the usual build, less for one cut to a small card
+static int gVectorMaxZoom = -1;                  // -1 = not read yet
+static int vectorMaxZoom() {
+  if (gVectorMaxZoom < 0) {
+    SdSource pm;
+    if (!pm.open("/map.pmtiles")) return 14;
+    pmt::Archive arc(pm);
+    if (arc.open()) gVectorMaxZoom = arc.header().max_zoom < ZMAX ? arc.header().max_zoom : ZMAX;
+    pm.close();
+  }
+  return gVectorMaxZoom < 0 ? 14 : gVectorMaxZoom;
+}
+
 static void renderVectorView() {
-  // **Follows the current zoom.** Data covers z0-14 (/map.pmtiles' maxzoom=14).
-  // zoom<=14 uses the tile at that zoom; zoom>14 upscales z14 (overzoom).
-  const int dataZ = zoom < 14 ? zoom : 14;
+  // **Follows the current zoom**, as far as the archive goes. Closer in, its last
+  // zoom is upscaled (overzoom).
+  const int maxZ = vectorMaxZoom();
+  const int dataZ = zoom < maxZ ? zoom : maxZ;
   const int over = zoom - dataZ;                 // >=0. Overzoom level
   const int pxPerTile = 256 << over;             // On-screen px per tile at the display zoom
   auto fdiv = [](int a, int b) { return a >= 0 ? a / b : -(((-a) + b - 1) / b); };
@@ -886,6 +900,12 @@ static void renderVectorView() {
     }
   }
   placeAndDrawLabels();                          // Place and draw all tiles' labels together, in rank order
+  if (over > 0 && maxZ < 14) {                    // Say why the picture is coarse
+    char msg[40]; snprintf(msg, sizeof(msg), "map data ends at zoom %d", maxZ);
+    frame.fillRect(0, mapTop(), VW, 11, TFT_BLACK);
+    frame.setTextColor(TFT_WHITE, TFT_BLACK);
+    frame.drawString(msg, 3, mapTop() + 2);
+  }
   if (gVtLowMem) {                                // Couldn't generate -> don't silently go blank
     frame.fillRect(0, mapTop(), VW, 11, TFT_BLACK);
     frame.drawFastHLine(0, mapTop(), VW, TFT_YELLOW);
@@ -1560,7 +1580,7 @@ static void render() {
   if (uiMode == UI_MAPS)      { renderMaps(); return; }
   TileStats st = {0, 0, 0, 0};
   if (vectorMode) {
-    // **Off-grid vector rendering.** Renders SD's /map.pmtiles at z14 (no network needed)
+    // **Off-grid vector rendering.** Renders SD's /map.pmtiles (no network needed)
     renderVectorView();
   } else {
     const int32_t left = curX() - VW / 2, top = curY() - mapH() / 2;
@@ -2001,6 +2021,7 @@ static void handleCommand(const char *cmd) {
     const int wrote = wf ? h2.writeToStream(&wf) : -1;
     if (wf) wf.close();
     h2.end();
+    gVectorMaxZoom = -1;                         // it may have been the map
     Serial.printf("ok dl %s %d B\n", path, wrote);
     return;
   }

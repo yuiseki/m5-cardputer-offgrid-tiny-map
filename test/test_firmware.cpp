@@ -512,7 +512,7 @@ static std::string world(int maxZoom, const std::string &tile) {
   const std::string gz = mk::gzipStored(tile);
   uint64_t n = 0;
   for (int z = 0; z <= maxZoom; z++) for (uint64_t i = 0; i < 1ull << (2 * z); i++) t[n++] = gz;
-  return mk::pmtiles(t, 14, 20);
+  return mk::pmtiles(t, maxZoom, 20);
 }
 static void vectorDraws() {
   fake::card.put("/vtcache/3/4/4.565", std::string(176 * 176 * 2, 0));
@@ -532,6 +532,23 @@ static void vectorDraws() {
   ex("lang japanese"); OK(onScreen("lang: two letters")); OK(onScreen("東京"));
   ex("lang fr"); OK(onScreen("Tokyo")); ex("lang ja"); snprintf(gLang, sizeof(gLang), "en"); localeLoad(); EQS(gLang, "ja");
   OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
+}
+// An archive may stop short of z14, to fit on a small card. Closer in, its last zoom is enlarged.
+static void shallowArchiveIsEnlarged() {
+  fake::card.put("/map.pmtiles", world(2, worldTile()));
+  boot(true, false); type("`");
+  zoom = 2; cmd("center 0 0"); OK(!onScreen("map data ends"));
+  for (int z : {3, 9, 14, 18}) {                               // the centre stays a corner: land left, sea right
+    frame.setTextColor(TFT_BLACK);                             // as drawing a place name leaves it
+    zoom = z; dirty = true; settle();
+    EQ(frame.at(130, 60), WATER); EQ(frame.at(100, 60), VtRender::background());
+    OK(onScreen("map data ends at zoom 2"));
+    for (auto &t : fake::shown) if (contains(t.s, "map data ends")) EQ(t.color, TFT_WHITE);   // on black
+  }
+  int deeper = 0;
+  for (auto &kv : fake::card.nodes) for (int z = 3; z <= 18; z++)
+    if (contains(kv.first, "/vtcache/" + std::to_string(z) + "/")) deeper++;
+  EQ(deeper, 0);
 }
 // Drawing the map takes a second or more. Typing a command must not wait for it, and
 // must not flash "rendering..." either.
@@ -746,7 +763,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(shallowArchiveIsEnlarged); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);
