@@ -1,3 +1,7 @@
+> [!NOTE]
+> This is an article posted to Hackster in the past, kept here as it was written.
+> Some of it is out of date. See the [README](README.md) for how the project works now.
+
 # M5Stack Cardputer Offgrid Tiny Map: The whole planet offline, steered by vim keys
 
 ## What I built
