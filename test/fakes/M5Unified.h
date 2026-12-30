@@ -65,7 +65,8 @@ class M5Canvas {
     w_ = w; h_ = h;
     return buf_ = new uint16_t[(size_t)w * (size_t)h]();
   }
-  void *getBuffer() { return buf_; }
+  // Whoever takes the buffer paints over it (vector tiles, https), text included
+  void *getBuffer() { fake::drawn.clear(); return buf_; }
   int width() const { return w_; }
   int height() const { return h_; }
   // Logical colour of a pixel, for assertions.
@@ -96,7 +97,7 @@ class M5Canvas {
   void setTextDatum(textdatum_t) {}
   int textWidth(const char *s) const { return (int)strlen(s) * (font_ ? font_->px / 2 : 6); }
   void drawString(const char *s, int x, int y) { fake::drawn.push_back({s, x, y, color_}); }
-  void pushSprite(int, int) { fake::shown = fake::drawn; fake::drawn.clear(); fake::pushes++; }
+  void pushSprite(int, int) { fake::shown = fake::drawn; fake::pushes++; }   // the sprite keeps its contents
   void readRect(int x, int y, int w, int h, uint16_t *out) const {
     for (int j = 0; j < h; j++) memcpy(out + j * w, buf_ + (y + j) * w_ + x, (size_t)w * 2);
   }

@@ -533,6 +533,31 @@ static void vectorDraws() {
   ex("lang fr"); OK(onScreen("Tokyo")); ex("lang ja"); snprintf(gLang, sizeof(gLang), "en"); localeLoad(); EQS(gLang, "ja");
   OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
 }
+// Drawing the map takes a second or more. Typing a command must not wait for it, and
+// must not flash "rendering..." either.
+static void commandLineDoesNotRedrawTheMap() {
+  fake::card.put("/map.pmtiles", world(2, worldTile()));
+  boot(true, false); type("`"); zoom = 2; cmd("center 0 0");
+  const uint16_t MARK = 0x1234;                                // gone as soon as the map is drawn again
+  auto mark = [&] { frame.fillRect(120, 60, 1, 1, MARK); };
+  auto kept = [&] { return frame.at(120, 60) == MARK; };
+  mark();
+  std::string line = ":";
+  for (char c : std::string(":wigle")) {
+    if (c != ':') line += c;
+    FakeKeyboard::State k; k.word = {c}; fake::keys.push_back(k); tick(2);
+    OK(onScreen(line + "_")); OK(!onScreen("rendering"));      // at once, not after a pause
+  }
+  settle(); OK(kept());
+  del(); OK(onScreen(":wigl_")); OK(kept());
+  for (int i = 0; i < 5; i++) del();
+  OK(!cmdMode); OK(onScreen("z2 ")); OK(kept());               // left again, the status line is back
+  ex("nonsense"); OK(onScreen("E492")); OK(kept());            // a message needs no map either
+  fake::nowMs += 4100; tick(3); OK(!onScreen("E492")); OK(onScreen("z2 ")); OK(kept());
+  type("l"); OK(!kept());                                      // moving does
+  type("zi"); mark(); type(":x"); OK(onScreen(":x_")); OK(kept());   // with the bars hidden too
+  del(); del(); OK(!onScreen(":")); OK(!kept());               // the map returns where the line was
+}
 static void vectorCacheIsReused() {
   fake::card.put("/map.pmtiles", world(2, worldTile()));
   boot(true, false); type("`"); zoom = 2; cmd("center 0 0");
@@ -721,7 +746,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);

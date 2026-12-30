@@ -234,6 +234,7 @@ static void setNetReady(bool v) {
   }
 }
 static bool dirty = true;
+static bool barDirty = false;          // Only the bottom bar changed: the map in the frame is still good
 
 static int lastDrawn = 0, lastFailed = 0, lastFromSd = 0, lastFromNet = 0;
 // Keep the SD diagnostic result around and repeat it in the heartbeat, so there's no need to catch it
@@ -1118,11 +1119,22 @@ static void gpsCommand(const char *a) {
   exMsgAt = millis(); dirty = true;
 }
 
+static void drawBottomBar();
+
+// del on the command line: erases one character, and leaves when there is none
+static void cmdBackspace() {
+  if (exLen) exBuf[--exLen] = 0; else cmdMode = false;
+  barDirty = true;
+  if (!cmdMode && !showInfo) dirty = true;       // the map continues under the hidden bar
+}
+
 static void runEx(const char *raw) {
+  if (!showInfo) dirty = true;                   // likewise
+  if (uiMode == UI_MAP) drawBottomBar();         // the line is entered: a screenshot shows the map
   const char *name = "";
   switch (parseExCmd(raw, &name)) {
     case ExCmd::Maps:
-      uiMode = UI_MAPS;
+      uiMode = UI_MAPS; dirty = true;
       mapsSel = srcActive;
       snprintf(exMsg, sizeof(exMsg), "");
       break;
@@ -1135,7 +1147,7 @@ static void runEx(const char *raw) {
       break;
     }
     case ExCmd::Wifi:
-      uiMode = UI_WIFI_LIST;
+      uiMode = UI_WIFI_LIST; dirty = true;
       scanSel = 0;
       wifiScan();
       snprintf(exMsg, sizeof(exMsg), "");
@@ -1146,8 +1158,8 @@ static void runEx(const char *raw) {
     case ExCmd::Gps:
       gpsCommand(name + 3);
       break;
-    case ExCmd::Lang: langCommand(name + 4); break;
-    case ExCmd::Tz:   tzCommand(name + 2); break;
+    case ExCmd::Lang: langCommand(name + 4); dirty = true; break;
+    case ExCmd::Tz:   tzCommand(name + 2); dirty = true; break;
     case ExCmd::Gpx:
       // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
       if (trackLogging) trackStop();
@@ -1157,7 +1169,6 @@ static void runEx(const char *raw) {
         if (pts < 0) snprintf(exMsg, sizeof(exMsg), "gpx: failed");
         else snprintf(exMsg, sizeof(exMsg), "gpx: %d pts written", pts);
       }
-      dirty = true;
       break;
     case ExCmd::Log:
       if (trackLogging) {
@@ -1168,7 +1179,6 @@ static void runEx(const char *raw) {
       } else {
         snprintf(exMsg, sizeof(exMsg), "log: needs SD");
       }
-      dirty = true;
       break;
     case ExCmd::Ss: {
       char path[32];
@@ -1189,7 +1199,7 @@ static void runEx(const char *raw) {
       exMsgAt = millis();
       break;
     case ExCmd::Intro:
-      uiMode = UI_ABOUT;
+      uiMode = UI_ABOUT; dirty = true;
       snprintf(exMsg, sizeof(exMsg), "");
       break;
     case ExCmd::VtClear:
@@ -1210,7 +1220,7 @@ static void runEx(const char *raw) {
       break;
   }
   exMsgAt = millis();
-  dirty = true;
+  barDirty = true;
 }
 
 // ---- Wi-Fi setup UI -----------------------------------------------------------
@@ -1507,6 +1517,41 @@ static void renderAbout() {
   frame.pushSprite(0, 0);
 }
 
+// Bottom bar = map and system. **As in vim, this doubles as the command line.**
+// On its own, because typing changes nothing else and the map takes a second or more
+static void drawBottomBar() {
+  if (!showInfo && !cmdMode) return;
+  double lat, lon;
+  worldToLatLon(wx18, wy18, ZREF, &lat, &lon);
+  char s[96];
+  char pw[16];
+  powerLabel(pw, sizeof(pw));
+  // **Stays silent when everything is healthy.** Tile counts and SD status aren't worth showing all the time,
+  // and showing them would bury the coordinates and power readout that actually matter. **Appended only when something's wrong**
+  char warn[16];
+  int wn = 0;
+  if (!sdReady && wn < (int)sizeof(warn) - 5)
+    wn += snprintf(warn + wn, sizeof(warn) - wn, " !sd");
+  if (lastFailed > 0 && wn < (int)sizeof(warn) - 6)
+    wn += snprintf(warn + wn, sizeof(warn) - wn, " !%d", lastFailed);
+  warn[wn] = 0;
+  char rec[12] = "";
+  if (trackLogging) snprintf(rec, sizeof(rec), " REC%lu", (unsigned long)trackCount);
+  snprintf(s, sizeof(s), "z%d %.4f,%.4f %s%s%s", zoom, lat, lon, pw, warn, rec);
+  frame.setTextColor(TFT_WHITE, TFT_BLACK);
+  frame.fillRect(0, VH - STATUS_H, VW, STATUS_H, TFT_BLACK);
+  frame.drawFastHLine(0, VH - STATUS_H, VW, 0x39E7);   // A thin gray divider line
+  if (cmdMode) {
+    char line[48];
+    snprintf(line, sizeof(line), ":%s_", exBuf);
+    frame.drawString(line, 2, VH - STATUS_H + 3);
+  } else if (exMsg[0] && millis() - exMsgAt < 4000) {
+    frame.drawString(exMsg, 2, VH - STATUS_H + 3);
+  } else {
+    frame.drawString(s, 2, VH - STATUS_H + 3);
+  }
+}
+
 static void drawVectorPending();   // Defined below. Used right after input in loop
 static void render() {
   if (uiMode == UI_ABOUT)     { renderAbout(); return; }
@@ -1558,23 +1603,6 @@ static void render() {
   }
 
   if (showInfo) {
-    double lat, lon;
-    worldToLatLon(wx18, wy18, ZREF, &lat, &lon);
-    char s[96];
-    char pw[16];
-    powerLabel(pw, sizeof(pw));
-    // **Stays silent when everything is healthy.** Tile counts and SD status aren't worth showing all the time,
-    // and showing them would bury the coordinates and power readout that actually matter. **Appended only when something's wrong**
-    char warn[16];
-    int wn = 0;
-    if (!sdReady && wn < (int)sizeof(warn) - 5)
-      wn += snprintf(warn + wn, sizeof(warn) - wn, " !sd");
-    if (lastFailed > 0 && wn < (int)sizeof(warn) - 6)
-      wn += snprintf(warn + wn, sizeof(warn) - wn, " !%d", lastFailed);
-    warn[wn] = 0;
-    char rec[12] = "";
-    if (trackLogging) snprintf(rec, sizeof(rec), " REC%lu", (unsigned long)trackCount);
-    snprintf(s, sizeof(s), "z%d %.4f,%.4f %s%s%s", zoom, lat, lon, pw, warn, rec);
     // **Fill the strip first, then draw.** Since it's never overlaid on the map, no shadow trickery is needed
     frame.setTextColor(TFT_WHITE, TFT_BLACK);
 
@@ -1607,20 +1635,8 @@ static void render() {
         frame.drawString(clk, VW - frame.textWidth(clk) - 2, 3);
       }
     }
-
-    // Bottom bar = map and system. **As in vim, this doubles as the command line**
-    frame.fillRect(0, VH - STATUS_H, VW, STATUS_H, TFT_BLACK);
-    frame.drawFastHLine(0, VH - STATUS_H, VW, 0x39E7);   // A thin gray divider line
-    if (cmdMode) {
-      char line[48];
-      snprintf(line, sizeof(line), ":%s_", exBuf);
-      frame.drawString(line, 2, VH - STATUS_H + 3);
-    } else if (exMsg[0] && millis() - exMsgAt < 4000) {
-      frame.drawString(exMsg, 2, VH - STATUS_H + 3);
-    } else {
-      frame.drawString(s, 2, VH - STATUS_H + 3);
-    }
   }
+  drawBottomBar();
   frame.pushSprite(0, 0);
 }
 
@@ -2088,7 +2104,7 @@ static void handleCommand(const char *cmd) {
     return;
   }
   if (!strcmp(cmd, "bs")) {
-    if (cmdMode) { if (exLen) exBuf[--exLen] = 0; else cmdMode = false; dirty = true; }
+    if (cmdMode) cmdBackspace();
     else if (uiMode != UI_MAP) wifiUiDel();
     Serial.println("ok bs");
     return;
@@ -2206,11 +2222,11 @@ static void handleChar(char c) {
   // While entering a command line, just buffer characters
   if (cmdMode) {
     if (c >= 0x20 && c < 0x7f && exLen < sizeof(exBuf) - 1) {
-      exBuf[exLen++] = c; exBuf[exLen] = 0; dirty = true;
+      exBuf[exLen++] = c; exBuf[exLen] = 0; barDirty = true;
     }
     return;
   }
-  if (c == ':') { cmdMode = true; exLen = 0; exBuf[0] = 0; exMsg[0] = 0; dirty = true; return; }
+  if (c == ':') { cmdMode = true; exLen = 0; exBuf[0] = 0; exMsg[0] = 0; barDirty = true; return; }
 
   // **Both `z` and `g` are prefixes.** In vim, neither does anything alone and both wait for the next key
   // (`g` is the entry point for gg gj gU gv gt gf gd g; ...).
@@ -2434,8 +2450,7 @@ void loop() {
     for (auto c : st.word) handleChar(c);
     if (st.del) {                       // del erases one character. Exits if already empty
       if (cmdMode) {
-        if (exLen) { exBuf[--exLen] = 0; } else { cmdMode = false; }
-        dirty = true;
+        cmdBackspace();
       } else if (uiMode != UI_MAP) {
         wifiUiDel();
       }
@@ -2452,6 +2467,11 @@ void loop() {
   // Nothing is drawn while the backlight is off: a vector render costs one to
   // two seconds and would be spent on a panel nobody can see. `dirty` stays
   // set, so waking paints the current state once.
+  if (barDirty && !dirty && uiMode == UI_MAP && screenSleepAwake(&gScreen)) {
+    drawBottomBar();
+    frame.pushSprite(0, 0);
+    barDirty = false;
+  }
   if (dirty && screenSleepAwake(&gScreen)) {
     // **Vector rendering takes 1-2 seconds,** so redrawing on every pan input would choke on itself.
     // It draws exactly once, 250ms after input goes quiet (raster is light, so it draws immediately)
@@ -2460,7 +2480,7 @@ void loop() {
       clampWorld();
       const bool wasVector = vectorMode;
       render();
-      dirty = false;
+      dirty = barDirty = false;
       // **Discards any keys queued during the long render** (prevents them from all firing at once right after)
       if (wasVector) { M5Cardputer.update(); lastInputMs = millis(); }
     }
@@ -2473,17 +2493,17 @@ void loop() {
     const int prevShown = pwrSm.shown; const bool prevUsb = pwrUsb;
     powerPoll();
     // **Judged by the displayed value, not the raw value.** Using the raw value would trigger a redraw every second
-    if (pwrSm.shown != prevShown || pwrUsb != prevUsb) dirty = true;
+    if (pwrSm.shown != prevShown || pwrUsb != prevUsb) barDirty = true;
   }
   if (millis() - lastTrend > 5000) {
     lastTrend = millis();
     const int prevTrend = pwrTr.trend;
     powerTrend();
-    if (pwrTr.trend != prevTrend) dirty = true;
+    if (pwrTr.trend != prevTrend) barDirty = true;
   }
 
   // Redraw at the moment the ex message disappears
-  if (exMsg[0] && millis() - exMsgAt >= 4000) { exMsg[0] = 0; dirty = true; }
+  if (exMsg[0] && millis() - exMsgAt >= 4000) { exMsg[0] = 0; barDirty = true; }
 
   static uint32_t lastStat = 0;
   if (millis() - lastStat > 3000) {
