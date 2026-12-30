@@ -25,5 +25,11 @@ int32_t geoClampY(int32_t y, int32_t worldSize, int32_t half);
 void geoWorldToLatLon(int32_t px, int32_t py, int z, double *lat, double *lon);
 void geoLatLonToWorld(double lat, double lon, int z, int32_t *px, int32_t *py);
 
+// Room for any cached tile path. The directory name is up to 109 characters and
+// "/tiles/" + "/18/262143/262143.png" add 28. **Use this for every buffer that
+// holds one**: at 64 bytes, z14 in Tokyo of a built-in source was already cut,
+// so its tiles were downloaded and then never found.
+static const int GEO_TILE_PATH_MAX = 144;
+
 // Location on the cache. `dir` is produced by mapUrlCacheDir in `map_url.h`
 void geoTilePath(const char *dir, int z, int x, int y, char *out, size_t n);

@@ -91,13 +91,17 @@ static void writePng(const char *path, const uint16_t *fb, int w, int h) {
   free(raw); free(z);
 }
 
-int main() {
+static int singlePassBad = 0;
+
+// Everything that needs the real tile. Returns false on failure; a missing
+// fixture is not one, because it is gitignored and the synthetic cases remain.
+static bool realTile() {
   const char *path = "test/tiles/taito-worst.pbf";
   FILE *f = fopen(path, "rb");
-  if (!f) { printf("SKIP test_vtrender (%s missing)\n", path); return 0; }
+  if (!f) { printf("  SKIP-FIXTURE %s missing; only the synthetic cases ran\n", path); return true; }
   fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
   uint8_t *buf = (uint8_t *)malloc(sz);
-  if (fread(buf, 1, sz, f) != (size_t)sz) { printf("FAIL read\n"); return 1; }
+  if (fread(buf, 1, sz, f) != (size_t)sz) { printf("FAIL read\n"); return false; }
   fclose(f);
 
   const int W = 240, H = 135;
@@ -132,7 +136,6 @@ int main() {
   // identical. A vector tile stores its layers alphabetically, so arrival order is
   // not paint order, and the priority plane is what reconciles them. If the plane
   // is ever wrong the two images diverge, and this is what notices.
-  int singlePassBad = 0;
   {
     static const char *const kLayers[] = {"landcover", "landuse",  "park",           "water",
                                           "waterway",  "building", "transportation"};
@@ -215,6 +218,14 @@ int main() {
       printf("  [info] plane-only rendering matches\n");
     }
   }
+
+  printf("  [info] crc=0x%08X water=%d building=%d px  -> shots/vt-host.png\n", crc, water, building);
+  free(buf);
+  return water > 0 && building > 0;
+}
+
+int main() {
+  const bool real = realTile();
 
   // ---- Synthetic edge cases: even-odd hole, RGB565 swap, clipping, priority ----
   {
@@ -303,7 +314,7 @@ int main() {
       printf("  [info] synthetic edge cases (hole, swap, clip, priority) passed\n");
   }
 
-  printf("PASS  crc=0x%08X water=%d building=%d px  -> shots/vt-host.png\n", crc, water, building);
-  free(buf);
-  return (water > 0 && building > 0 && !singlePassBad) ? 0 : 1;
+  const bool good = real && !singlePassBad;
+  printf("%s  vtrender\n", good ? "PASS" : "FAIL");
+  return good ? 0 : 1;
 }

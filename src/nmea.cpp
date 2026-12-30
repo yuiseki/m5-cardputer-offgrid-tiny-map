@@ -42,6 +42,12 @@ double nmeaDmToDeg(const char *v, char hemi) {
   return (hemi == 'S' || hemi == 'W') ? -deg : deg;
 }
 
+// Two digits, or -1. A garbled date must not become a time: it sets the clock
+static int two(const char *p) {
+  if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') return -1;
+  return (p[0] - '0') * 10 + (p[1] - '0');
+}
+
 bool nmeaParse(char *line, size_t n, NmeaFix *out) {
   memset(out, 0, sizeof(*out));
   if (!nmeaChecksumOk(line, n)) return false;
@@ -66,7 +72,8 @@ bool nmeaParse(char *line, size_t n, NmeaFix *out) {
       const double la = nmeaDmToDeg(f[2], f[3][0]);
       const double lo = nmeaDmToDeg(f[4], f[5][0]);
       // **0,0 arrives to mean "not yet filled in".** Don't treat it as a coordinate
-      if (la != 0 || lo != 0) {
+      // Nor anything off the globe: XOR lets through a pair of flipped digits
+      if ((la != 0 || lo != 0) && la >= -90 && la <= 90 && lo >= -180 && lo <= 180) {
         out->hasPos = true;
         out->lat = la;
         out->lon = lo;
@@ -86,15 +93,14 @@ bool nmeaParse(char *line, size_t n, NmeaFix *out) {
   if (!strncmp(type, "RMC", 3) && nf >= 10 && f[2][0] == 'A') {
     const char *t = f[1], *dt = f[9];
     if (strlen(t) >= 6 && strlen(dt) >= 6) {
-      const int hh = (t[0]-'0')*10 + (t[1]-'0');
-      const int mi = (t[2]-'0')*10 + (t[3]-'0');
-      const int ss = (t[4]-'0')*10 + (t[5]-'0');
-      const int dd = (dt[0]-'0')*10 + (dt[1]-'0');
-      const int mo = (dt[2]-'0')*10 + (dt[3]-'0');
-      const int yy = (dt[4]-'0')*10 + (dt[5]-'0');
-      out->hasTime = true;
-      // A 2-digit year is 2000+yy (GPS dates from 1980 onward; this formula is valid through 2079)
-      out->unixtime = nmeaEpoch(2000 + yy, mo, dd, hh, mi, ss);
+      const int hh = two(t), mi = two(t + 2), ss = two(t + 4);
+      const int dd = two(dt), mo = two(dt + 2), yy = two(dt + 4);
+      if (hh >= 0 && hh < 24 && mi >= 0 && mi < 60 && ss >= 0 && ss <= 60 &&   // 60 = leap second
+          dd >= 1 && dd <= 31 && mo >= 1 && mo <= 12 && yy >= 0) {
+        out->hasTime = true;
+        // A 2-digit year is 2000+yy (GPS dates from 1980 onward; this formula is valid through 2079)
+        out->unixtime = nmeaEpoch(2000 + yy, mo, dd, hh, mi, ss);
+      }
     }
     return true;
   }

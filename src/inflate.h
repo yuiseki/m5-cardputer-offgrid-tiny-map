@@ -2,7 +2,7 @@
 //
 // PMTiles gzips both the directory and the tiles. The Cardputer has no PSRAM, and a
 // Taito-ku z14 tile is 822KB compressed / 1.47MB decompressed, neither of which fits in RAM.
-// So input is read sequentially from SD, and output is streamed to SD keeping a 64KB
+// So input is read sequentially from SD, and output is streamed to SD keeping a 32KB
 // ring window. Directories are small, so we use the memory-to-memory bulk version for those.
 #pragma once
 

@@ -64,12 +64,14 @@ struct CountSink : vtile::Sink {
   }
 };
 
-int main() {
+// Everything that needs the real tile. The synthetic cases in main() run without
+// it: the fixture is gitignored, so on a fresh clone they are all there is.
+static void realTile() {
   const char *path = "test/tiles/taito-worst.pbf";
   FILE *f = fopen(path, "rb");
   if (!f) {
-    printf("SKIP test_vtile (%s missing. Place a real tile to run)\n", path);
-    return 0;
+    printf("  SKIP-FIXTURE %s missing; only the synthetic cases ran\n", path);
+    return;
   }
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
@@ -169,6 +171,10 @@ int main() {
   }
 
   free(buf);
+}
+
+int main() {
+  realTile();
 
   // ---- Synthetic PBF edge cases (independent of external fixtures) ----
   {

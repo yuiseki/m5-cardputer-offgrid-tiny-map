@@ -123,6 +123,7 @@ struct SdRingOutput : inf::Output {
   File &f; long wpos = 0;
   uint8_t wbuf[1024]; size_t wn = 0;
   bool owned = false;
+  bool failed = false;                 // a write came up short (card full or pulled)
   explicit SdRingOutput(File &file) : f(file) {
     // The same window the directory pass uses: a lookup is finished before its
     // tile is decompressed, so they never want it at once. Reserving one each
@@ -136,16 +137,22 @@ struct SdRingOutput : inf::Output {
     if (!ring) return;
     if (owned) free(ring); else inf::releaseWindow(ring);
   }
-  void flush() { if (wn) { f.write(wbuf, wn); wn = 0; } }
+  // False once any write has come up short. **Check it after the last one**: a tile
+  // missing its tail looks exactly like a finished tile from then on
+  bool flush() {
+    if (wn && f.write(wbuf, wn) != wn) failed = true;
+    wn = 0;
+    return !failed;
+  }
   bool put(uint8_t b) override {
     ring[wpos & 0x7FFF] = b;
     wbuf[wn++] = b; if (wn == sizeof(wbuf)) flush();
-    wpos++; return true;
+    wpos++; return !failed;            // stops the inflate instead of unpacking into nothing
   }
   bool copy(unsigned dist, unsigned len) override {
     if ((long)dist > wpos) return false;
     for (unsigned k = 0; k < len; k++) put(ring[(wpos - dist) & 0x7FFF]);
-    return true;
+    return !failed;
   }
   long total() const override { return wpos; }
 };

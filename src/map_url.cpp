@@ -73,7 +73,8 @@ void mapUrlFormat(const char *url, int z, int x, int y, char *out, size_t n) {
   const char *p = url;
   size_t o = 0;
   while (*p && o + 12 < n) {
-    if (p[0] == '{' && p[2] == '}' && (p[1] == 'z' || p[1] == 'x' || p[1] == 'y')) {
+    // Look at p[1] first: for a URL ending in `{`, p[2] is past the terminator
+    if (p[0] == '{' && (p[1] == 'z' || p[1] == 'x' || p[1] == 'y') && p[2] == '}') {
       const int v = (p[1] == 'z') ? z : (p[1] == 'x') ? x : y;
       o += snprintf(out + o, n - o, "%d", v);
       p += 3;

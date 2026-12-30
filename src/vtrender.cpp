@@ -174,6 +174,18 @@ static int gPolyN = 0, gPolyR = 0;
 // Scratch point list used by lines and the overflow fallback (shared since they're never used at the same time)
 static int gTmpX[vtile::VTILE_MAX_RING], gTmpY[vtile::VTILE_MAX_RING];
 
+// Tile coordinate -> buffer pixel. **Bounded**, because a corrupt tile can hold any
+// 32-bit coordinate: unbounded, the conversion overflows and a line that long is
+// walked pixel by pixel for minutes. Real tiles stay within a few thousand px, and
+// at this bound the edge arithmetic in fillRings still fits a 32-bit long.
+static inline int toPx(int32_t v, float scale, int off) {
+  const float LIM = 16000.0f;
+  float f = v * scale + 0.5f;
+  if (f > LIM) f = LIM; else if (f < -LIM) f = -LIM;
+  const int p = off + (int)f;
+  return p > 16383 ? 16383 : p < -16383 ? -16383 : p;
+}
+
 // A Sink that colors one layer by class
 struct VtSink : vtile::Sink {
   VtRender *r;
@@ -227,8 +239,8 @@ struct VtSink : vtile::Sink {
     if (cur.line) {                              // lines have no holes, so draw immediately
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
       for (int i = 0; i < m; i++) {
-        gTmpX[i] = r->offx_ + (int)(pts[i].x * r->scale_ + 0.5f);
-        gTmpY[i] = r->offy_ + (int)(pts[i].y * r->scale_ + 0.5f);
+        gTmpX[i] = toPx(pts[i].x, r->scale_, r->offx_);
+        gTmpY[i] = toPx(pts[i].y, r->scale_, r->offy_);
       }
       for (int i = 0; i + 1 < m; i++)
         drawLine(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX[i], gTmpY[i], gTmpX[i + 1], gTmpY[i + 1], cur.color, cur.radius);
@@ -238,15 +250,15 @@ struct VtSink : vtile::Sink {
     if (gPolyR < POLY_MAXRINGS && gPolyN + n <= POLY_MAXPTS) {
       gRingStart[gPolyR++] = gPolyN;
       for (int i = 0; i < n; i++) {
-        gPx[gPolyN] = (int16_t)(r->offx_ + (int)(pts[i].x * r->scale_ + 0.5f));
-        gPy[gPolyN] = (int16_t)(r->offy_ + (int)(pts[i].y * r->scale_ + 0.5f));
+        gPx[gPolyN] = (int16_t)(toPx(pts[i].x, r->scale_, r->offx_));
+        gPy[gPolyN] = (int16_t)(toPx(pts[i].y, r->scale_, r->offy_));
         gPolyN++;
       }
     } else {                                     // overflow: fill just this ring standalone (holes get broken but it won't crash)
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
       for (int i = 0; i < m; i++) {
-        gTmpX[i] = r->offx_ + (int)(pts[i].x * r->scale_ + 0.5f);
-        gTmpY[i] = r->offy_ + (int)(pts[i].y * r->scale_ + 0.5f);
+        gTmpX[i] = toPx(pts[i].x, r->scale_, r->offx_);
+        gTmpY[i] = toPx(pts[i].y, r->scale_, r->offy_);
       }
       fillRing(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX, gTmpY, m, cur.color);
     }

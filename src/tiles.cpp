@@ -163,7 +163,7 @@ static bool looksLikePng(const char *path) {
 // a file cut off midway never remains in the cache (if it did, it would lock in a black tile)
 static bool fetchToSd(int z, int x, int y) {
   if (!gNetReady || !gSdReady) return false;
-  char dir[64], path[80];
+  char dir[GEO_TILE_PATH_MAX], path[GEO_TILE_PATH_MAX];
   char st[110];
   mapCacheDir(srcActive, st, sizeof(st));
   char *slash = strchr(st, '/');
@@ -286,7 +286,7 @@ static void drawTileInner(int z, int x, int y, int dx, int dy, TileStats *st) {
     return;
   }
 
-  char path[64];
+  char path[GEO_TILE_PATH_MAX];
   tilePath(z, x, y, path, sizeof(path));
   bool cached = looksLikePng(path);
   if (!cached) {

@@ -85,8 +85,23 @@ under `/dev/serial/by-id/` in `platformio.ini`.
 Host side tests run with an ordinary compiler, no board required:
 
 ```sh
-./tools/run-tests.sh
+./tools/run-tests.sh             # everything
+./tools/run-tests.sh vtile geo   # only those two
+SAN=1 ./tools/run-tests.sh       # with AddressSanitizer and UBSan
+COVERAGE=1 ./tools/run-tests.sh  # line coverage of src/ at the end
 ```
+
+The whole firmware is covered, not only the modules without Arduino code:
+`test/test_firmware.cpp` builds `main.cpp` unmodified against the stand-ins in
+`test/fakes/` for the screen, keyboard, SD card, Wi-Fi, HTTP and GPS, then boots
+it and presses keys. The stand-ins can also fail on purpose: a full card, a card
+that refuses a rename, a server that answers with garbage.
+
+They cannot show how a real board behaves. Timing, the SPI bus, real Wi-Fi and
+how the screen looks still have to be checked on the hardware.
+
+A real tile at `test/tiles/taito-worst.pbf` adds a few more checks. It is not in
+the repository, and without it the tests say so and run the synthetic cases only.
 
 ## Preparing the microSD
 

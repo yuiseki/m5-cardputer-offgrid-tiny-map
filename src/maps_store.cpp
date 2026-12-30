@@ -42,15 +42,20 @@ void mapsSetSdReady(bool ready) { mapsSdReady = ready; }
 bool mapAdd(const char *url) {
   if (mapN >= MAP_MAX) return false;
   if (!mapUrlValid(url)) return false;
+  if (strlen(url) >= (size_t)MAP_URL) return false;   // cut to fit, it would ask for the wrong tiles
   snprintf(mapSrc[mapN].url, MAP_URL, "%s", url);
   mapSrc[mapN].tls = mapUrlIsTls(url);
   mapN++;
   return true;
 }
 
+// A reloaded list can be shorter than the selection. Every loader ends with this
+static void keepActiveInRange() { if (srcActive >= mapN) srcActive = srcFirstUsable(); }
+
 void mapLoadDefaults() {
   mapN = 0;
   for (int i = 0; i < MAP_DEFAULT_N; i++) mapAdd(MAP_DEFAULTS[i]);
+  keepActiveInRange();
 }
 
 // Name and cache-destination derivation live in `map_url.cpp` (doesn't depend on
@@ -120,6 +125,7 @@ int mapsLoadFromSd() {
   }
   f.close();
   if (!mapN) { mapLoadDefaults(); return 0; }
+  keepActiveInRange();
   return mapN;
 }
 
@@ -158,7 +164,9 @@ int mapsSyncBuiltins() {
     f.printf("%s\n", MAP_DEFAULTS[i]);
     add++;
   }
-  f.printf("# maps-version: %d\n", MAPS_VERSION);
+  // **Start on a new line.** A file edited by hand often has no final newline, and
+  // then this marker would become part of the last URL and break that source
+  f.printf("\n# maps-version: %d\n", MAPS_VERSION);
   f.close();
   if (add) mapsLoadFromSd();
   return add;

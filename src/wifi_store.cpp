@@ -97,7 +97,9 @@ int wifiImportFromSd() {
   int added = 0;
   while (f.available() && added < WIFI_MAX) {
     String line = f.readStringUntil('\n');
-    line.trim();
+    // Drop the CR of a file saved on Windows and nothing else. **trim() would also eat
+    // the tab of an open network (empty password) and spaces that belong to a password**
+    if (line.endsWith("\r")) line.remove(line.length() - 1);
     if (!line.length() || line[0] == '#') continue;
     const int t = line.indexOf('\t');
     if (t <= 0) continue;

@@ -58,7 +58,12 @@ class Cursor {
   // Reads 1 byte and advances. Refills when the window runs out
   uint8_t next() {
     if (pos_ < bufOff_ || pos_ >= bufOff_ + bufLen_) refill();
-    if (bufLen_ == 0) return 0;                 // at the end. Returns 0 (the caller stops via end)
+    if (bufLen_ == 0) {
+      // Nothing came back: past the end, or the card was pulled. Move to the end
+      // so the caller's `tell() < end` loop stops. Staying put would spin forever.
+      if (pos_ < end_) pos_ = end_;
+      return 0;
+    }
     return buf_[(size_t)(pos_++ - bufOff_)];
   }
 
@@ -67,7 +72,7 @@ class Cursor {
     int s = 0;
     while (pos_ < end_) {
       const uint8_t x = next();
-      r |= (uint64_t)(x & 0x7F) << s;
+      if (s < 64) r |= (uint64_t)(x & 0x7F) << s;   // a corrupt varint can run on past 10 bytes
       if (!(x & 0x80)) break;
       s += 7;
     }

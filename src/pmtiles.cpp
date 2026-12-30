@@ -100,7 +100,7 @@ struct DirPass : inf::Output {
   inline void feed(uint8_t b) {
     ring[wpos++ & 0x7FFF] = b;
     if (done) return;
-    acc |= (uint64_t)(b & 0x7F) << shift;
+    if (shift < 64) acc |= (uint64_t)(b & 0x7F) << shift;
     if (b & 0x80) { shift += 7; return; }
     const uint64_t v = acc; acc = 0; shift = 0;
     onVarint(v);
@@ -168,12 +168,13 @@ bool findEntry(ByteSource &src, uint64_t off, uint32_t clen, Comp comp,
   int64_t match, j; uint64_t matchId, runLen, rawj;
   { DirPass p1; p1.mode = 1; p1.tile_id = tile_id;
     if (!runPass(src, off, clen, comp, p1)) return false;
+    if (!p1.done) return false;                         // cut short: the offsets were never reached
     if (p1.match < 0) return false;                     // not present in this directory
     if (p1.j < 0) return false;                         // raw[0] should always be nonzero. Corrupted
     match = p1.match; j = p1.j; matchId = p1.matchId; runLen = p1.runLen; rawj = p1.rawj;
   }                                                     // p1's 32KB ring is freed here
   DirPass p2; p2.mode = 2; p2.inMatch = match; p2.inJ = j;
-  if (!runPass(src, off, clen, comp, p2)) return false;
+  if (!runPass(src, off, clen, comp, p2) || !p2.done) return false;
 
   const uint64_t offset = (rawj - 1) + p2.sumLen;       // closed form
   if (runLen > 0 && tile_id >= matchId + runLen) return false;

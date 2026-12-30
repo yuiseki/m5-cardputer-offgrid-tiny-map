@@ -65,6 +65,7 @@
 #include "ex_cmd.h"           // Pure vim `:command` parser (has tests)
 #include "screen_sleep.h"     // Battery-level smoothing, voltage trend, labeling (has tests)
 #include "screen_out.h"     // Send the screen over serial (M5SHOT01 / ESPREC1)
+#include "utf8.h"           // Cut labels between characters (has tests)
 #include "ui_warn.h"        // Warning shown when nothing could be drawn (has tests)
 
 // **Wi-Fi credentials are never embedded at compile time.**
@@ -238,7 +239,6 @@ static size_t tileBufSize = 0;
 
 // ---- Small helpers -------------------------------------------------------------
 
-static int32_t worldSize(int z) { return geoWorldSize(z); }
 
 static void clampWorld() {
   const int32_t ws = worldSizeRef();
@@ -537,6 +537,10 @@ static void drawWigleMarker() {
 static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, size_t n2) {
   snprintf(outPath, n2, "/vtcache/%u/%u/%u.pbf", z, x, y);
   if (SD.exists(outPath)) return true;                   // Already exists
+  // Unpack under a temp name and rename, so a tile cut short by a full card or a
+  // power loss is never taken for a finished one on the next boot
+  char tmpPath[44];
+  snprintf(tmpPath, sizeof(tmpPath), "%st", outPath);
   // locate in /map.pmtiles -> stream-decompress
   SdSource pm;
   if (!pm.open("/map.pmtiles")) return false;
@@ -548,14 +552,15 @@ static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, s
   snprintf(dir, sizeof(dir), "/vtcache"); SD.mkdir(dir);
   snprintf(dir, sizeof(dir), "/vtcache/%u", z); SD.mkdir(dir);
   snprintf(dir, sizeof(dir), "/vtcache/%u/%u", z, x); SD.mkdir(dir);
-  File tmp = SD.open(outPath, FILE_WRITE);
+  File tmp = SD.open(tmpPath, FILE_WRITE);
   if (!tmp) { pm.close(); return false; }
   SdRangeInput tin(pm.ch, off, len);
   SdRingOutput tout(tmp);
-  if (!tout.ok) { tmp.close(); pm.close(); SD.remove(outPath); return false; }   // Couldn't get 64KB
+  if (!tout.ok) { tmp.close(); pm.close(); SD.remove(tmpPath); return false; }   // Couldn't get the window
   const long raw = inf::gunzip(tin, tout);
-  tout.flush(); tmp.close(); pm.close();
-  if (raw < 0) { SD.remove(outPath); return false; }
+  const bool wrote = tout.flush();
+  tmp.close(); pm.close();
+  if (raw < 0 || !wrote || !SD.rename(tmpPath, outPath)) { SD.remove(tmpPath); return false; }
   return true;
 }
 
@@ -590,7 +595,9 @@ struct LabelFileSink : vtile::Sink {
     int tx = pts[0].x, ty = pts[0].y;
     if (tx < 0) tx = 0; else if (tx > 4095) tx = 4095;
     if (ty < 0) ty = 0; else if (ty > 4095) ty = 4095;
-    int L = (int)strlen(pendName); if (L > 44) L = 44;
+    pendName[44] = 0;                            // the record holds at most 44 bytes
+    utf8TrimTail(pendName);
+    const int L = (int)strlen(pendName);
     const int16_t r16 = (int16_t)pendRank;
     uint8_t hdr[7] = {(uint8_t)(r16 & 0xFF),  (uint8_t)((r16 >> 8) & 0xFF),
                       (uint8_t)(tx & 0xFF),   (uint8_t)((tx >> 8) & 0xFF),
@@ -1374,7 +1381,12 @@ static void handleWifiChar(char c) {
     dirty = true;
     return;
   }
-  if (uiMode == UI_MAPS && c == 'r') { mapsLoadFromSd(); dirty = true; return; }
+  if (uiMode == UI_MAPS && c == 'r') {
+    mapsLoadFromSd();
+    if (mapsSel >= mapN) mapsSel = mapN ? mapN - 1 : 0;   // the list may be shorter now
+    dirty = true;
+    return;
+  }
   if (uiMode == UI_MAPS) {
     if (c == 'j' || c == '.') { if (mapsSel + 1 < mapN) { mapsSel++; dirty = true; } }
     else if (c == 'k' || c == ';') { if (mapsSel > 0) { mapsSel--; dirty = true; } }
@@ -1677,7 +1689,7 @@ static void handleCommand(const char *cmd) {
     }
     if (!strncmp(a, "reload", 6)) {
       const int got = mapsLoadFromSd();
-      if (srcActive >= mapN) srcActive = 0;
+      if (mapsSel >= mapN) mapsSel = mapN ? mapN - 1 : 0;
       Serial.printf("ok maps reload %d\n", got);
       return;
     }
@@ -1830,8 +1842,10 @@ static void handleCommand(const char *cmd) {
     SdRingOutput tout(tmp);
     if (!tout.ok) { Serial.println("ok pmt: no 32KB window for inflate"); tmp.close(); pm.close(); return; }
     const long raw = inf::gunzip(tin, tout);
-    tout.flush(); tmp.close(); pm.close();
+    const bool wrote = tout.flush();
+    tmp.close(); pm.close();
     const uint32_t t_inf = millis() - t0;
+    if (!wrote) { Serial.println("ok pmt: write failed (card full?)"); return; }
     if (raw < 0) { Serial.printf("ok pmt: inflate err %ld\n", raw); return; }
     // Draw the decompressed raw MVT (the existing path)
     SdSource rawsrc;
@@ -2187,6 +2201,11 @@ void setup() {
     p.putUInt("boots", gBootCount);
     p.end();
   }
+
+  // The clock is shown in JST. configTime() sets this too, but only once Wi-Fi is
+  // up, and off the grid the time comes from GPS: the clock then read 9 hours early
+  setenv("TZ", "JST-9", 1);
+  tzset();
 
   WiFi.onEvent(onWifiEvent);          // Captures the disconnect reason
   Serial.begin(115200);
