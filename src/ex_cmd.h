@@ -9,6 +9,7 @@ enum class ExCmd {
   Wifi,
   Wigle,
   Gpx,
+  Gps,       // takes arguments: the rest of the trimmed string
   Log,
   Ss,
   Vmap,

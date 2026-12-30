@@ -18,5 +18,6 @@ ExCmd parseExCmd(const char *raw, const char **trimmedOut) {
   if (!strcmp(s, "vmap"))       return ExCmd::Vmap;
   if (!strcmp(s, "intro"))      return ExCmd::Intro;
   if (!strcmp(s, "vtclear"))    return ExCmd::VtClear;
+  if (!strcmp(s, "gps") || !strncmp(s, "gps ", 4)) return ExCmd::Gps;
   return ExCmd::Unknown;
 }

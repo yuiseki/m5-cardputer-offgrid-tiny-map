@@ -35,28 +35,28 @@ int main() {
   // ---- CSV formatting -----------------------------------------------------------
   {
     char b[80];
-    trackFormatCsv(1785627860LL, 35.725740, 139.790700, true, 12.3, 1, 10, b, sizeof(b));
-    eqs("has altitude", b, "1785627860,35.725740,139.790700,12.3,1,10");
-    trackFormatCsv(1785627860LL, 35.725740, 139.790700, false, 0, 1, 10, b, sizeof(b));
-    eqs("no altitude is blank", b, "1785627860,35.725740,139.790700,,1,10");
+    trackFormatCsv(1785627860LL, 35.681240, 139.767130, true, 12.3, 1, 10, b, sizeof(b));
+    eqs("has altitude", b, "1785627860,35.681240,139.767130,12.3,1,10");
+    trackFormatCsv(1785627860LL, 35.681240, 139.767130, false, 0, 1, 10, b, sizeof(b));
+    eqs("no altitude is blank", b, "1785627860,35.681240,139.767130,,1,10");
   }
 
   // ---- CSV parsing (round trip) ---------------------------------------------------
   {
     TrackPoint p;
-    ok("parses with altitude", trackParseCsv("1785627860,35.725740,139.790700,12.3,1,10", &p));
+    ok("parses with altitude", trackParseCsv("1785627860,35.681240,139.767130,12.3,1,10", &p));
     ok("time", p.unixtime == 1785627860LL);
-    near("lat", p.lat, 35.725740, 1e-6);
-    near("lon", p.lon, 139.790700, 1e-6);
+    near("lat", p.lat, 35.681240, 1e-6);
+    near("lon", p.lon, 139.767130, 1e-6);
     ok("hasAlt", p.hasAlt);
     near("alt", p.alt, 12.3, 0.01);
     ok("fixq", p.fixq == 1);
     ok("sats", p.sats == 10);
 
     TrackPoint q;
-    ok("parses without altitude", trackParseCsv("1785627860,35.725740,139.790700,,1,10", &q));
+    ok("parses without altitude", trackParseCsv("1785627860,35.681240,139.767130,,1,10", &q));
     ok("hasAlt=false", !q.hasAlt);
-    near("lat preserved", q.lat, 35.725740, 1e-6);
+    near("lat preserved", q.lat, 35.681240, 1e-6);
 
     // Malformed lines
     TrackPoint r;
@@ -77,11 +77,11 @@ int main() {
 
   // ---- GPX trkpt ----------------------------------------------------------
   {
-    TrackPoint p = {1785627860LL, 35.725740, 139.790700, true, 12.3, 1, 10};
+    TrackPoint p = {1785627860LL, 35.681240, 139.767130, true, 12.3, 1, 10};
     char b[160];
     trackFormatTrkpt(&p, b, sizeof(b));
-    ok("lat attribute", strstr(b, "lat=\"35.725740\"") != nullptr);
-    ok("lon attribute", strstr(b, "lon=\"139.790700\"") != nullptr);
+    ok("lat attribute", strstr(b, "lat=\"35.681240\"") != nullptr);
+    ok("lon attribute", strstr(b, "lon=\"139.767130\"") != nullptr);
     ok("ele", strstr(b, "<ele>12.3</ele>") != nullptr);
     ok("time is UTC", strstr(b, "<time>2026-08-01T23:44:20Z</time>") != nullptr);
     ok("closes tag", strstr(b, "</trkpt>") != nullptr);

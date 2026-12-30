@@ -102,7 +102,7 @@ static void passwordsStayPrivate() {
 static void rasterCache() {
   boot(); tick(1);
   OK(lastDrawn > 0); EQ(lastFailed, 0); EQ(lastFromNet, lastDrawn);
-  EQS(fake::requests[0].userAgent, "CardputerMaps/0.1.0 (+https://github.com/yuiseki)");
+  EQS(fake::requests[0].userAgent, "CardputerMaps/0.1.0 (+https://github.com/yuiseki/m5-cardputer-offgrid-tiny-map)");
   OK(fake::requests[0].tls);
   const size_t asked = fake::requests.size();
   type("r");
@@ -355,6 +355,24 @@ static void fakeGpsIgnoresRealOne() {
   cmd("gps feed " + gga(35, 139)); OK(fabs(gpsLat - 10) < 1e-3);
   cmd("gps real"); OK(!gpsValid);
 }
+// Typed on the device, with no receiver attached.
+static void fakeGpsFromTheKeyboard() {
+  boot(); settle(); EQ(topBarH(), 0);
+  ex("gps fake tokyo-tower"); OK(gpsValid); OK(topBarH() > 0);
+  OK(onScreen("sim 35.65858,139.74543"));                      // never shown as a real fix
+  OK(!onScreen("gps 35.65858"));
+  type("gg"); double lat, lon; worldToLatLon(wx18, wy18, ZREF, &lat, &lon);
+  OK(fabs(lat - 35.65858) < 1e-4 && fabs(lon - 139.74543) < 1e-4);
+  ex("gps fake 48.8584 2.2945"); OK(fabs(gpsLat - 48.8584) < 1e-9 && fabs(gpsLon - 2.2945) < 1e-9);
+  ex("gps fake nowhere"); OK(onScreen("gps fake: place or lat lon")); OK(fabs(gpsLat - 48.8584) < 1e-9);
+  ex("gps real"); OK(!gpsValid); EQ(topBarH(), 0);             // as if it had never been used
+  ex("gps"); OK(onScreen("gps fake"));
+}
+// A track is a record of where the device went.
+static void fakeGpsIsNotLogged() {
+  boot(); fake::setUnix(1785627860); ex("log"); ex("gps fake haneda"); tick(5);
+  cmd("gps feed " + gga(35.0, 139.0)); EQ(trackCount, 0);
+}
 
 // ---- Track log -------------------------------------------------------------------
 static void trackToGpxFile() {
@@ -494,6 +512,7 @@ static std::string world(int maxZoom, const std::string &tile) {
   return mk::pmtiles(t, 14, 20);
 }
 static void vectorDraws() {
+  fake::card.put("/vtcache/3/4/4.565", std::string(176 * 176 * 2, 0));
   fake::card.put("/map.pmtiles", world(3, worldTile()));
   boot(true, false); type("`");
   OK(vectorMode);                                              // the archive on the card is enough
@@ -502,7 +521,8 @@ static void vectorDraws() {
   // At z3 the centre is a tile corner: land just left of it, sea just right.
   EQ(frame.at(130, 40), WATER); EQ(frame.at(100, 40), VtRender::background());
   EQ(frame.at(240 - 1, 40), WATER);
-  OK(fake::card.has("/vtcache/3/4/4.565")); EQ(fake::card.nodes["/vtcache/3/4/4.565"]->size(), 176 * 176 * 2);
+  OK(fake::card.has("/vtcache/3/4/4.r2")); EQ(fake::card.nodes["/vtcache/3/4/4.r2"]->size(), 176 * 176 * 2);
+  OK(!fake::card.has("/vtcache/3/4/4.565"));                   // what an older firmware baked is replaced
   wx18 += 187 << 15; wy18 += 128 << 15; dirty = true; settle();   // bring a label into view
   OK(onScreen("東京")); OK(!onScreen("Plain")); OK(!onScreen("Hidden"));    // collides with a more important one
 }
@@ -672,6 +692,7 @@ int main() {
   RUN(panAndZoom); RUN(prefixKeys); RUN(gotoPosition); RUN(screenBlanking); RUN(escInsideScreensGoesBack); RUN(commandLine);
   RUN(mapsScreen); RUN(selectionSurvivesReordering); RUN(reloadShorterList); RUN(mapsOverSerial);
   RUN(gpsDetected); RUN(gpsAbsent); RUN(clockFromGps); RUN(clockFromGpsWithoutWifi); RUN(fakeGpsIgnoresRealOne);
+  RUN(fakeGpsFromTheKeyboard); RUN(fakeGpsIsNotLogged);
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);

@@ -28,6 +28,9 @@ int main() {
   ok("vtclear", parseExCmd("vtclear") == ExCmd::VtClear);
 
   const char *trimmed = nullptr;
+  ok("gps", parseExCmd("gps") == ExCmd::Gps);
+  ok("gps with arguments", parseExCmd(" gps fake 1 2", &trimmed) == ExCmd::Gps && !strcmp(trimmed, "gps fake 1 2"));
+  ok("gpsx is unknown", parseExCmd("gpsx") == ExCmd::Unknown);
   ok("unknown cmd", parseExCmd("  foobar", &trimmed) == ExCmd::Unknown);
   ok("trimmed output", trimmed != nullptr && strcmp(trimmed, "foobar") == 0);
   ok("trailing space is unknown", parseExCmd("maps ") == ExCmd::Unknown);

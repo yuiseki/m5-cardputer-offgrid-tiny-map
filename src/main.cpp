@@ -1,31 +1,14 @@
-// Cardputer ADV Map Pager
+// M5Stack Cardputer Offgrid Tiny Map: the device itself.
 //
-// A port of the ATOMS3R version (cj-m5-atoms3r-map). Same "ultra-tiny map"
-// concept, but the hardware differs, so the design has been changed:
+// This file holds the state, the screens, the keys and the serial console. Whatever
+// can be decided without hardware lives in its own module, with tests.
 //
-//   - Screen 128x128 -> 240x135. Size is not hardcoded; read at runtime
-//   - Input: tilt + Grove 5-way switch -> **56-key keyboard**
-//   - **No PSRAM** (confirmed: esptool's Features does not list Embedded PSRAM).
-//     The ATOMS3R version kept a 9-tile cache + a 256x256 mosaic in PSRAM,
-//     but that doesn't fit here. The only large buffer kept in SRAM is **a single frame**
-//   - **Tiles are drawn via microSD.** The full PNG is never loaded into RAM
-//
-// Coordinates are kept in "world pixels." At zoom z the whole world is
-// 256*2^z px, so at z18 that's 67,108,864 px, which fits in an int32.
-//
-// ---- Two issues fixed after on-device testing on 2026-07-28 -----------------
-//
-// (1) Screenshot colors were corrupted. LovyanGFX sprites hold 16bpp pixels
-//     **with byte-swapped order**, and readRect returns them as-is.
-//     Declaring little-endian was wrong; **fmt = 1 (RGB565 BE)** is correct.
-//     Confirmed by swapping the most common color in a captured PNG:
-//     (189,223,255) -> (255,247,247), which is osm-bright's background color.
-//
-// (2) The screen went solid black above a certain zoom. The RAM-based PNG
-//     approach capped size at 96KB, but osm-bright's urban tiles measured
-//     **99,869B at z10 and 110,054B at z12** (measured from the server),
-//     -> Stopped loading into RAM; **stream-save to SD, then draw from SD.**
-//     This structurally removes the RAM-cap problem.
+// What shapes the design:
+//   - **No PSRAM.** The one large buffer is the frame (240x135, 64 KB). Tiles, vector
+//     or raster, are streamed through the microSD card and never held whole in RAM
+//   - Coordinates are "world pixels" at z18: 256 * 2^18 = 67,108,864, fits an int32
+//   - Everything a key does can also be done over serial, so that a host can drive
+//     the device and take screenshots without anyone touching it
 
 #include <M5Cardputer.h>
 #include <WiFi.h>
@@ -58,6 +41,7 @@
 #include "wigle_store.h"     // WiGLE API key (NVS primary, SD import path)
 #include "geo.h"            // World-pixel coordinates (has tests)
 #include "nmea.h"           // GPS sentence parsing (has tests)
+#include "gps_fake.h"       // `gps fake` arguments (has tests)
 #include "gps_smooth.h"     // GPS coordinate smoothing (has tests)
 #include "track_log.h"       // GPS logger (CSV/GPX, has tests)
 #include "b64.h"            // base64 and CRC32 for ESPREC1 (has tests)
@@ -71,7 +55,6 @@
 
 // **Wi-Fi credentials are never embedded at compile time.**
 // Baking them in would let `strings` read them out of the distributed binary. NVS is primary, SD is the fallback.
-// Rationale for the storage choice: findings/013
 
 static uint32_t gBootCount = 0;   // Boot count from NVS. Shown in [stat]
 
@@ -84,7 +67,7 @@ static bool sdReady = false;          // Whether SD is usable. Placed early sinc
 
 static const int TILE = GEO_TILE;
 // At z0 the whole world is 256x256 px. The viewport (240x135) almost fits it
-// horizontally, so we can go down to z0. The ATOMS3R version's ZMIN=2 was just carried over with no technical reason
+// horizontally, so we can go down to z0
 static const int ZMIN = 0, ZMAX = 18;
 static const int PAN_STEP = 48;                  // Pan distance per key press [px]
 // Cap for the RAM-only path used only when there's no SD. Since z12 measured
@@ -106,7 +89,7 @@ static const size_t RAM_TILE_LIMIT = 128 * 1024;
 // **An ODbL requirement.** OSMF's Attribution Guidelines allow either showing
 // attribution in a corner of the map or **on a startup splash**. If shown in a corner, it may collapse after 5 seconds,
 // but it **must always remain reachable afterward** (an `(i)` button or an About menu).
-// Given a 240x135 screen with two status bars already, **splash + a `?` About screen** was chosen.
+// Given a 240x135 screen with two status bars already, **splash + an About screen (`:intro`)** was chosen.
 // That satisfies the requirement with zero ongoing screen real estate.
 // **The version string lives here only.** It also appears in the UA, so maintaining it in two places would always drift
 #define APP_VER_STR "0.1.0"
@@ -115,9 +98,8 @@ static const char *APP_NAME  = "Cardputer Maps";
 // requires "send a User-Agent that clearly identifies your application," and
 // **explicitly states that the default UA gets blocked** (since it allows neither identification nor contact).
 // HTTPClient's default is `ESP32HTTPClient`, so leaving it as-is gets requests rejected.
-// **Replace the URL with the actual repository on release** (currently the author's page)
 static const char *TILE_UA =
-    "CardputerMaps/" APP_VER_STR " (+https://github.com/yuiseki)";
+    "CardputerMaps/" APP_VER_STR " (+https://github.com/yuiseki/m5-cardputer-offgrid-tiny-map)";
 static const char *APP_VER   = APP_VER_STR;
 static const char *OSM_CREDIT = "(c) OpenStreetMap contributors";
 static const char *OSM_URL    = "openstreetmap.org/copyright";
@@ -129,7 +111,7 @@ static uint16_t *rowbuf = nullptr;
 static int VW = 0, VH = 0;
 
 // The info line is **never overlaid on the map.** A dedicated strip is reserved at the bottom and drawn there only.
-// Overlaying it would blend with map colors and become unreadable (per the author's own observation)
+// Overlaying it would blend with map colors and become unreadable
 static bool showInfo = true;          // Placed early since mapH() references it
 static bool vectorMode = false;       // true = render SD's /map.pmtiles as vector tiles (off-grid)
 static uint32_t lastInputMs = 0;      // Time of the most recent key input. Used to debounce vector rendering
@@ -168,7 +150,7 @@ static void handleWifiChar(char c);
 static bool connectWiFi(uint32_t timeout_ms = 15000);
 
 // **A vim-style command line.** Enter it with `:`, run with Enter, erase one character with del (exit when empty).
-// Not bound to `?` because **vim reserves that for backward search** (per the author's own observation).
+// Not bound to `?` because **vim reserves that for backward search**.
 // In vim, `:intro` shows the version and credits screen, matching exactly what an attribution screen means here
 static bool cmdMode = false;
 static char exBuf[40];
@@ -177,13 +159,17 @@ static char exMsg[40] = "";           // One line of the execution result. Shown
 static uint32_t exMsgAt = 0;
 static bool timeIsValid();            // Defined below (NTP sync section). Referenced by topBarH
 static uint32_t gpsBaud = 0;          // GPS baud rate. 0 = not detected. Placed early since topBarH() references it
+// **Since there's no fix indoors, marker appearance can't be checked visually.**
+// `gps fake` puts the position anywhere (gps_fake.h); `gps real` clears it.
+// Holds the simulated fix quality, 0 = off. While on, the top bar says "sim", not "gps"
+static int gpsFake = 0;
 static const int STATUS_H = 13;
 
 // **Two status bars, top and bottom.** Bottom = map and system (zoom, view center, power),
-// top = GPS (fix coordinates, status). Kept separate **to avoid mixing the fix with the view center** (per the author's own observation).
+// top = GPS (fix coordinates, status). Kept separate **to avoid mixing the fix with the view center**.
 // The top bar appears **only when GPS is detected,** so as not to waste 13px on a build without the cap.
 // **Shown if either GPS is present or the clock is valid.** The clock can be shown even without GPS
-static inline int topBarH() { return (showInfo && (gpsBaud || timeIsValid())) ? STATUS_H : 0; }
+static inline int topBarH() { return (showInfo && (gpsBaud || gpsFake || timeIsValid())) ? STATUS_H : 0; }
 static inline int mapTop()  { return topBarH(); }
 static inline int mapH()    { return VH - topBarH() - (showInfo ? STATUS_H : 0); }
 
@@ -292,9 +278,6 @@ static double wgLat = 0, wgLon = 0;
 static int wgHits = 0, wgScanned = 0;      // Result of the most recent :wigle
 static uint32_t wgAt = 0;
 static const int WIGLE_QUERY_CAP = 32;     // Cap on new lookups per :wigle run (cached hits don't count)
-// **Since there's no fix indoors, marker appearance can't be checked visually.**
-// `gps fake <quality>` lets a position and quality be synthesized (`gps real` clears it)
-static int gpsFake = 0;
 
 // **Which NMEA fix qualities can be trusted.** 1=standalone 2=DGPS 3=PPS 4/5=RTK.
 // 6=dead reckoning, 7=manual input, 8=simulation must NOT be trusted as a position.
@@ -385,7 +368,7 @@ static void gpsHandleLine(char *line, size_t n) {
     gpsSatsUsed = fx.satsUsed;
   }
   if (fx.hasPos) {
-    // **Raw fixes are jittery,** so smooth with an EMA + deadband before use (per the author's own observation).
+    // **Raw fixes are jittery,** so smooth with an EMA + deadband before use.
     // `gps fake` sets gpsLat/gpsLon directly through a separate path, so only real GPS reaches here
     if (gpsSmoothing) {
       double sl, so;
@@ -497,7 +480,7 @@ static void drawGpsMarker() {
 
   // **Quality 6 = dead reckoning is drawn "pale red."** A position is shown, but it wasn't obtained
   // directly from satellites; it's estimated from recent motion, so its trust level differs.
-  // It's not drawn hollow, since that would look like "no position" (the author's own call)
+  // It's not drawn hollow, since that would look like "no position"
   const bool stale = (gpsFixQ < 1);          // No fix for 10 seconds, or none at all
   const bool est   = !stale && !gpsTrusted();  // e.g. 6=dead reckoning
   const uint16_t col = est ? frame.color565(255, 150, 150) : TFT_RED;
@@ -565,7 +548,7 @@ static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, s
 // **Draw around the current view center using z14 vector tiles.** No network required.
 // 1 tile = 256px (z14 native). Center is placed at the middle of the screen
 // ---- place labels (off-grid; drawn with M5GFX's built-in Japanese font) -----
-// SDF fonts need 3.86MB for Japanese and don't fit on a board without PSRAM (findings/008), so
+// SDF fonts need 3.86MB for Japanese and don't fit on a board without PSRAM, so
 // **rendering uses M5GFX's flash-resident font.** Placement (rank order, collision avoidance) is hand-rolled.
 struct PlaceLabel { char text[48]; int16_t x, y; int rank; };
 static PlaceLabel gLabels[48];
@@ -644,20 +627,22 @@ static void placeAndDrawLabels() {
 }
 
 // ---- Raster tile cache -----------------------------------------------------
-// Vector rendering is heavy (a few seconds per tile). Draw it **exactly once** and bake RGB565 to SD (.565),
+// Vector rendering is heavy (a few seconds per tile). Draw it **exactly once** and bake RGB565 to SD (.r2),
 // after which it's just upscaled via bilinear interpolation and blitted. Labels are stashed in a separate file (.lbl)
 // in tile-local coordinates. The resolution used is the largest that fits in the free heap (maxblock ~69KB), i.e. 176px
-// (256px=131KB doesn't fit). .565 is stored as **logical RGB565**; interpolation happens first, then byte-swap at blit time.
+// (256px=131KB doesn't fit). It is stored as **logical RGB565**; interpolation happens first, then byte-swap at blit time.
 static const int VT_RASTER = 176;
+// The raster's extension is the renderer's version. **Raise it when the drawing changes**, so
+// that cards do not go on showing what an older firmware baked. The .pbf files stay valid.
 
 // Generation splits into strips sized to available memory, but below this even a single strip is too tight, so it gives up (with a warning).
 // **blit is a row stream and needs no malloc, so anything already cached can always be drawn.**
 static bool gVtLowMem = false;
 static const uint32_t VT_RING_MIN = 16000;        // Lower bound below which generation is abandoned (minimum strip + margin)
 
-// Generate the tile's raster (.565) if it doesn't exist. Returns true if present.
+// Generate the tile's raster (.r2) if it doesn't exist. Returns true if present.
 static bool ensureTileRaster(int z, int x, int y) {
-  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.565", z, x, y);
+  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.r2", z, x, y);
   const size_t want = (size_t)VT_RASTER * VT_RASTER * 2;
   if (SD.exists(rp)) {                             // Already generated? Use it if the size matches
     File chk = SD.open(rp, FILE_READ);
@@ -671,7 +656,7 @@ static bool ensureTileRaster(int z, int x, int y) {
 
   // **Decide the strip height based on free memory.** If the full 176x176 (~62KB) is available, do it in one strip (fast);
   // if fragmented, split into several (only cutting the memory needed, keeping quality at 176px). Right after `:wigle`, etc.,
-  // lets generation succeed even with a 40KB maxblock (see findings/022). blit is a row stream, so this doesn't affect it.
+  // lets generation succeed even with a 40KB maxblock. blit is a row stream, so this doesn't affect it.
   // The shared inflate window is free again by now -- the pbf finished
   // decompressing above -- and 32 KiB is 93 rows of raster, so borrow it
   // rather than asking a heap that no longer has a block this size. Reserving
@@ -698,8 +683,8 @@ static bool ensureTileRaster(int z, int x, int y) {
   }
   if (!rb) { gVtLowMem = true; return false; }
 
-  // Write to a temp name and rename, so a .565 truncated mid-write is never mistaken for "already generated"
-  char tp[52]; snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.565t", z, x, y);
+  // Write to a temp name and rename, so a raster truncated mid-write is never mistaken for "already generated"
+  char tp[52]; snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.r2t", z, x, y);
   SD.remove(tp);
   File f = SD.open(tp, FILE_WRITE);
   bool ok = (bool)f;
@@ -709,6 +694,7 @@ static bool ensureTileRaster(int z, int x, int y) {
     for (int s0 = 0; s0 < VT_RASTER && ok; s0 += stripH) {   // Draw and write strip by strip, top to bottom
       const int h = (s0 + stripH <= VT_RASTER) ? stripH : (VT_RASTER - s0);
       VtRender r(rb, VT_RASTER, h);
+      r.setZoom(z);
       r.setSwap(false);                           // Logical RGB565 (easier to interpolate)
       r.setView(0, -s0, VT_RASTER);               // Strip s0 lands at buffer row 0 (clipped outside)
       r.clear(VtRender::background());
@@ -727,6 +713,8 @@ static bool ensureTileRaster(int z, int x, int y) {
   if (shared) inf::releaseWindow(shared); else free(rb);
   if (!ok) { SD.remove(tp); return false; }
   SD.remove(rp); SD.rename(tp, rp);
+  snprintf(tp, sizeof(tp), "/vtcache/%d/%d/%d.565", z, x, y);
+  SD.remove(tp);                                 // The first version's raster: 62 KB that nothing reads now
   // Bake labels (.lbl) (place kept in tile-local coordinates)
   char lp[48]; snprintf(lp, sizeof(lp), "/vtcache/%d/%d/%d.lbl", z, x, y);
   SD.remove(lp);
@@ -739,12 +727,12 @@ static bool ensureTileRaster(int z, int x, int y) {
   return true;
 }
 
-// Read .565 (logical RGB565) and blit it, upscaled with **bilinear interpolation**, into screen range [ox,ox+pxPerTile).
+// Read .r2 (logical RGB565) and blit it, upscaled with **bilinear interpolation**, into screen range [ox,ox+pxPerTile).
 // **Rather than malloc-ing the full 62KB, only the 2 required rows are read from SD** (a full read fails under
-// fragmentation, e.g. causing "only labels get drawn" right after `:wigle`; a row stream can always draw -> findings/022).
+// fragmentation, e.g. causing "only labels get drawn" right after `:wigle`; a row stream can always draw).
 // Interpolation splits R5/G6/B5 and blends with 8-bit fractional weights, then byte-swaps into the frame.
 static void blitTileRaster(uint16_t *fb, int z, int x, int y, int ox, int oy, int pxPerTile) {
-  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.565", z, x, y);
+  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.r2", z, x, y);
   File f = SD.open(rp, FILE_READ);
   if (!f) return;
   static uint16_t rowA[VT_RASTER], rowB[VT_RASTER];   // Two source rows (no malloc)
@@ -865,7 +853,7 @@ static void renderVectorView() {
 }
 
 // **Immediately draw "new zoom + rendering" over the previous map.** Vector rendering takes 1-15 seconds, so
-// without this the user assumes input isn't registering and mashes keys (per the author's own observation)
+// without this the user assumes input isn't registering and mashes keys
 static void drawVectorPending() {
   char msg[40];
   double lat, lon;
@@ -996,7 +984,7 @@ static void doWigleLocate() {
   exMsgAt = millis(); dirty = true;
 }
 
-// **Save the screen to SD as a BMP.** Works even without a host connected (per the author's own observation).
+// **Save the screen to SD as a BMP.** Works even without a host connected.
 // The sequence counter lives in NVS; if a filename already exists (e.g. after swapping cards), it's skipped to avoid collisions.
 // Saved under `/shots/NNNN.bmp`
 static bool saveScreenshotToSd(char *outPath, size_t n2) {
@@ -1028,8 +1016,7 @@ static bool saveScreenshotToSd(char *outPath, size_t n2) {
 
 // Commands run via `:`. **Both the keyboard and serial go through the same function,**
 // so sending `:intro` from the host verifies it without manual typing
-// Recursively delete an SD directory. **After changing the renderer or cache format, .565 files need regenerating,**
-// but a same-sized .565 is mistaken for "already generated." `:vtclear` wipes it all out.
+// Recursively delete an SD directory. `:vtclear` uses it to drop the rendered tile cache.
 static int rmTreeSd(const char *path) {
   File d = SD.open(path);
   if (!d) return 0;
@@ -1046,6 +1033,28 @@ static int rmTreeSd(const char *path) {
   d.close();
   SD.rmdir(path);
   return n;
+}
+
+// `gps fake ...` and `gps real`, from the keyboard and from serial alike
+static void gpsCommand(const char *a) {
+  while (*a == ' ') a++;
+  GpsFake f;
+  if (!strcmp(a, "real")) {
+    gpsFake = 0; gpsValid = false; gpsFixQ = 0; gpsSatsUsed = 0; gpsSmoothReset(&gpsSm);
+    snprintf(exMsg, sizeof(exMsg), "gps real");
+  } else if (strncmp(a, "fake", 4) || (a[4] && a[4] != ' ')) {
+    snprintf(exMsg, sizeof(exMsg), "usage: gps fake <place>, gps real");
+  } else if (!gpsFakeParse(a + 4, &f)) {
+    snprintf(exMsg, sizeof(exMsg), "gps fake: place or lat lon");
+  } else {
+    if (!f.hasPos) worldToLatLon(wx18, wy18, ZREF, &f.lat, &f.lon);
+    gpsLat = f.lat; gpsLon = f.lon;
+    gpsFake = gpsFixQ = f.quality;
+    gpsSatsUsed = (f.quality == 6) ? 4 : 12;
+    gpsValid = true; gpsLastFixMs = millis();
+    snprintf(exMsg, sizeof(exMsg), "gps fake (gg to go)");
+  }
+  exMsgAt = millis(); dirty = true;
 }
 
 static void runEx(const char *raw) {
@@ -1072,6 +1081,9 @@ static void runEx(const char *raw) {
       break;
     case ExCmd::Wigle:
       doWigleLocate();
+      break;
+    case ExCmd::Gps:
+      gpsCommand(name + 3);
       break;
     case ExCmd::Gpx:
       // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
@@ -1194,8 +1206,8 @@ static bool wifiIsStored(const String &ssid) {
   return false;
 }
 
-// One character shown at the left of the list entry. **"Saved" alone doesn't say which one was actually in use**
-// (per the author's own observation), so the currently connected one and the last-used one are distinguished
+// One character shown at the left of the list entry. **"Saved" alone doesn't say which one was actually in use**,
+// so the currently connected one and the last-used one are distinguished
 static char wifiMark(const String &ssid) {
   if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) return '>';   // Currently connected
   if (wifiGetLast() == ssid) return '~';                                 // Last used
@@ -1231,7 +1243,7 @@ static void renderWifiList() {
 //
 // **The domain is shown as a heading, with style identifiers listed below it.**
 // If a domain goes down, every style under it goes down with it, so the layout needs to
-// make "is this a meaningful switch target" readable at a glance (per the author's own observation).
+// make "is this a meaningful switch target" readable at a glance.
 // Style identifiers shown are **TileServer GL's identifiers verbatim** (making up aliases would be confusing).
 static void renderMaps() {
   frame.fillSprite(TFT_BLACK);
@@ -1269,7 +1281,7 @@ static void renderMaps() {
       }
     } else {
       mapStyle(si, style, sizeof(style));
-      // **URLs without an identifier are shown as "(none)."** A bare `-` wouldn't read clearly (per the author's own observation)
+      // **URLs without an identifier are shown as "(none)."** A bare `-` wouldn't read clearly
       const char *label = mapUrlStyleLabel(style);
       if (si == mapsSel) {
         frame.fillRect(0, y - 1, VW, 12, 0x0410);
@@ -1325,7 +1337,7 @@ static void wifiUiEnter() {
   if (uiMode == UI_WIFI_LIST) {
     if (!scanN) return;
     const String ssid = scanSsid[scanSel];
-    // **Saved networks are switched to directly on Enter** (per the author's own specification).
+    // **Saved networks are switched to directly on Enter**.
     // The password prompt is only shown for unsaved networks
     String ss, pp;
     passBuf[0] = 0; passLen = 0;
@@ -1392,7 +1404,7 @@ static void handleWifiChar(char c) {
   }
   if (uiMode == UI_WIFI_LIST) {
     // **Uses the same bindings as the map view.** `k`/`;` moves up, `j`/`.` moves down.
-    // Making only the arrow-cross (`;` `.`) work would be inconsistent (per the author's own observation)
+    // Making only the arrow-cross (`;` `.`) work would be inconsistent
     if (c == 'j' || c == '.') { if (scanSel + 1 < scanN) { scanSel++; dirty = true; } }
     else if (c == 'k' || c == ';') { if (scanSel > 0) { scanSel--; dirty = true; } }
     else if (c == 'r') { wifiScan(); }
@@ -1463,7 +1475,7 @@ static void render() {
   drawWigleMarker();                   // WiGLE positioning (if any). Different color from GPS
 
   // **When nothing could be drawn, show what to do next instead of a black screen.**
-  // A blank black screen looks "broken" and leaves the user with no next step (per the author's own observation)
+  // A blank black screen looks "broken" and leaves the user with no next step
   {
     const UiWarn w = vectorMode ? UiWarn{false, "", ""}
                                 : uiWarnFor(st.drawn, st.failed, netReady, sdReady);
@@ -1509,7 +1521,11 @@ static void render() {
       frame.fillRect(0, 0, VW, STATUS_H, TFT_BLACK);
       frame.drawFastHLine(0, STATUS_H - 1, VW, 0x39E7);
       // Left: GPS (only when detected). If absent, leave it blank and show only the clock
-      if (gpsBaud) {
+      if (gpsFake) {
+        char t[80];
+        snprintf(t, sizeof(t), "sim %.5f,%.5f", gpsLat, gpsLon);
+        frame.drawString(t, 2, 3);
+      } else if (gpsBaud) {
         char t[80];
         if (!gpsValid || gpsFixQ < 1)
           snprintf(t, sizeof(t), "gps --  ?%d", gpsSatsView);
@@ -1597,130 +1613,303 @@ static bool cmdOverflow = false;
 
 static void handleChar(char c);        // Defined below. Used by the `key` command
 
+// Wi-Fi configuration. **Tab-separated** because SSIDs and passwords can contain spaces.
+// **The password is never included in the response**
+static void consoleWifi(const char *cmd) {
+  const char *a = cmd + 4;
+  while (*a == ' ') a++;
+  if (!strncmp(a, "list", 4)) {
+    const int n2 = wifiCount();
+    Serial.printf("ok wifi %d stored\n", n2);
+    for (int i = 0; i < n2; i++) {
+      String ss, pp;
+      if (wifiGet(i, ss, pp))
+        Serial.printf("  %d %s (pass %d chars)\n", i, ss.c_str(), pp.length());
+    }
+    return;
+  }
+  if (!strncmp(a, "clear", 5)) { wifiClear(); Serial.println("ok wifi cleared"); return; }
+  // **Connect immediately after configuring, without rebooting.** Needed by the on-device setup UI too.
+  // **Calls the same path as the UI (wifiConnectTo) directly.** Returns the failure code too
+  if (!strncmp(a, "to ", 3)) {
+    const String want(a + 3);
+    String ss, pp; bool found = false;
+    for (int i = 0, n2 = wifiCount(); i < n2; i++)
+      if (wifiGet(i, ss, pp) && ss == want) { found = true; break; }
+    if (!found) { Serial.printf("ok wifi to %s: not stored\n", want.c_str()); return; }
+    wifiLastReason = -1;
+    setNetReady(wifiConnectTo(ss, pp));
+    dirty = true;
+    Serial.printf("ok wifi to %s net=%d status=%d reason=%d ip=%s\n", ss.c_str(),
+                  (int)netReady, wifiLastStatus, wifiLastReason,
+                  WiFi.localIP().toString().c_str());
+    return;
+  }
+  if (!strncmp(a, "connect", 7)) {
+    WiFi.disconnect();
+    setNetReady(connectWiFi());
+    dirty = true;
+    Serial.printf("ok wifi connect net=%d ip=%s\n", (int)netReady,
+                  WiFi.localIP().toString().c_str());
+    return;
+  }
+  // Returns the scan results and current selection. Needed to drive the UI reliably
+  if (!strncmp(a, "aps", 3)) {
+    Serial.printf("ok wifi aps n=%d sel=%d\n", scanN, scanSel);
+    for (int i = 0; i < scanN; i++)
+      Serial.printf("  %d %c %s %d\n", i, wifiMark(scanSsid[i]),
+                    scanSsid[i].c_str(), scanRssi[i]);
+    return;
+  }
+  if (!strncmp(a, "export", 6)) {
+    const int w = wifiExportToSd();
+    Serial.printf("ok wifi export %d -> %s\n", w, WIFI_FILE);
+    return;
+  }
+  if (!strncmp(a, "import", 6)) {
+    const int got = wifiImportFromSd();
+    Serial.printf("ok wifi import %d\n", got);
+    return;
+  }
+  if (!strncmp(a, "add ", 4)) {
+    const char *arg = a + 4;
+    const char *tab = strchr(arg, '\t');
+    if (!tab) { Serial.println("ok wifi add needs SSID<TAB>PASS"); return; }
+    wifiAdd(String(arg).substring(0, tab - arg), String(tab + 1));
+    Serial.printf("ok wifi add (now %d stored)\n", wifiCount());
+    return;
+  }
+  Serial.println("ok wifi list|add|clear|import|export|connect");
+}
+
+// Lists and switches sources. **No automatic failover** (a deliberate policy change)
+static void consoleMaps(const char *cmd) {
+  const char *a = cmd + 4;
+  while (*a == ' ') a++;
+  if (!strncmp(a, "use ", 4)) {
+    const int i = atoi(a + 4);       // **Referenced by index.** No nicknames
+    if (i < 0 || i >= mapN) { Serial.println("ok maps: out of range"); return; }
+    if (!srcUsable(i)) { Serial.println("ok maps: needs SD (tls fragments the heap)"); return; }
+    srcActive = i; mapsSaveSel(); dirty = true;
+    char h[64], st[40];
+    mapHost(i, h, sizeof(h)); mapStyle(i, st, sizeof(st));
+    Serial.printf("ok maps use %d %s %s\n", i, h, mapUrlStyleLabel(st));
+    return;
+  }
+  if (!strncmp(a, "reload", 6)) {
+    const int got = mapsLoadFromSd();
+    if (mapsSel >= mapN) mapsSel = mapN ? mapN - 1 : 0;
+    Serial.printf("ok maps reload %d\n", got);
+    return;
+  }
+  if (!strncmp(a, "reset", 5)) {
+    const int got = mapsReset();
+    Serial.printf("ok maps reset %d bak=%d %s\n", got, (int)mapsBakOk, MAPS_BAK);
+    return;
+  }
+  if (!strncmp(a, "sync", 4)) {
+    Serial.printf("ok maps sync %d (file v%d -> v%d)\n",
+                  mapsSyncBuiltins(), mapsFileVersion(), MAPS_VERSION);
+    return;
+  }
+  if (!strncmp(a, "write", 5)) {
+    Serial.printf("ok maps write %d\n", (int)mapsWriteDefault());
+    return;
+  }
+  Serial.printf("ok maps active=%d n=%d\n", srcActive, mapN);
+  for (int i = 0; i < mapN; i++) {
+    char h[64], st[40];
+    mapHost(i, h, sizeof(h)); mapStyle(i, st, sizeof(st));
+    Serial.printf("  %2d %c %-24s %-18s tls=%d %s\n", i, i == srcActive ? '>' : ' ',
+                  h, mapUrlStyleLabel(st),
+                  (int)mapSrc[i].tls, srcUsable(i) ? "" : "needs SD");
+  }
+}
+
+static void consoleVtFetch(const char *cmd) {
+  // Fetch raw MVT from tile.yuiseki.net to SD (http; no TLS needed, so heap headroom is comfortable).
+  // Args: "z x y"
+  int z, x, y;
+  if (sscanf(cmd + 8, "%d %d %d", &z, &x, &y) != 3) { Serial.println("ok vtfetch: z x y"); return; }
+  if (!sdReady) { Serial.println("ok vtfetch: needs SD"); return; }
+  SD.mkdir("/vt");
+  char url[96], path[40];
+  snprintf(url, sizeof(url), "http://tile.yuiseki.net/data/v3/%d/%d/%d.pbf", z, x, y);
+  snprintf(path, sizeof(path), "/vt/%d_%d_%d.pbf", z, x, y);
+  WiFiClient c2; HTTPClient h2;
+  if (!h2.begin(c2, url)) { Serial.println("ok vtfetch: begin failed"); return; }
+  h2.setUserAgent(TILE_UA);
+  h2.setTimeout(20000);
+  const int code = h2.GET();
+  if (code != HTTP_CODE_OK) { Serial.printf("ok vtfetch code=%d\n", code); h2.end(); return; }
+  File wf = SD.open(path, FILE_WRITE);
+  const int wrote = wf ? h2.writeToStream(&wf) : -1;
+  if (wf) wf.close();
+  h2.end();
+  Serial.printf("ok vtfetch %s %d B\n", path, wrote);
+}
+
+static void consoleVt(const char *cmd) {
+  if (!sdReady) { Serial.println("ok vt: needs SD"); return; }
+  // **Can it be walked without loading the whole thing?** Reports heap / maxblock before and after walking
+  struct VtProbe : vtile::Sink {
+    long feats = 0, parts = 0; int maxRing = 0; int layers = 0;
+    bool wantLayer(const char *n) override {
+      return strcmp(n, "poi") && strcmp(n, "housenumber");
+    }
+    void beginLayer(const char *, int) override { layers++; }
+    void feature(vtile::GeomType, const vtile::Tags &) override { feats++; }
+    void part(const vtile::Pt *, int k, vtile::GeomType, bool) override {
+      parts++; if (k > maxRing) maxRing = k;
+    }
+  } probe;
+  SdSource src;
+  if (!src.open(cmd + 3)) { Serial.println("ok vt: open failed"); return; }
+  const uint32_t h0 = ESP.getFreeHeap();
+  const uint32_t b0 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  const uint32_t t0 = millis();
+  vtile::walk(src, probe);
+  const uint32_t ms = millis() - t0;
+  const uint32_t h1 = ESP.getFreeHeap();
+  const uint32_t b1 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+  src.close();
+  Serial.printf("ok vt %s size=%u layers=%d feats=%ld parts=%ld maxRing=%d %ums\n",
+                cmd + 3, (unsigned)src.size(), probe.layers, probe.feats, probe.parts,
+                probe.maxRing, (unsigned)ms);
+  // **Confirms the heap isn't consumed while walking** (evidence it's not loading everything)
+  Serial.printf("   heap %u->%u (d=%d)  maxblock %u->%u (d=%d)\n",
+                (unsigned)h0, (unsigned)h1, (int)(h1 - h0),
+                (unsigned)b0, (unsigned)b1, (int)(b1 - b0));
+}
+
+static void consolePmt(const char *cmd) {
+  // **Off-grid rendering.** Looks up (z,x,y) from SD's /map.pmtiles and draws it. No network needed
+  if (!sdReady) { Serial.println("ok pmt: needs SD"); return; }
+  int z, x, y;
+  if (sscanf(cmd + 4, "%d %d %d", &z, &x, &y) != 3) { Serial.println("ok pmt: z x y"); return; }
+  SdSource pm;
+  if (!pm.open("/map.pmtiles")) { Serial.println("ok pmt: no /map.pmtiles"); return; }
+  pmt::Archive arc(pm);
+  if (!arc.open()) { Serial.println("ok pmt: bad header"); pm.close(); return; }
+  // What the device thinks it is holding. A split planet is 39 chunks and
+  // 77 GiB; anything else here is the actual problem, not the lookup.
+  Serial.printf("ok pmt: src chunks=%d total=%llu (%.2f GiB) zrange=%u..%u\n",
+                pm.ch.nChunks, (unsigned long long)pm.ch.size(),
+                (double)pm.ch.size() / 1073741824.0,
+                arc.header().min_zoom, arc.header().max_zoom);
+  uint64_t off; uint32_t len;
+  if (!arc.locate((uint8_t)z, x, y, off, len)) {
+    // "could not look" and "nothing there" are different answers.
+    Serial.println(pmt::lastWasLowMemory() ? "ok pmt: out of memory for the directory window"
+                                           : "ok pmt: tile not found");
+    pm.close(); return;
+  }
+  const uint32_t t0 = millis();
+  // Stream-decompress the tile (gzip) to a temp file on SD (can't seek, so it's dropped to a file first).
+  // **map.pmtiles is never opened twice** (a duplicate handle to the same file corrupts ESP32's SD implementation).
+  // Since Archive has already returned off/len, its File is reused as the range input
+  SD.mkdir("/vt");
+  File tmp = SD.open("/vt/_tmp.pbf", FILE_WRITE);
+  if (!tmp) { Serial.println("ok pmt: tmp open failed"); pm.close(); return; }
+  SdRangeInput tin(pm.ch, off, len);
+  SdRingOutput tout(tmp);
+  if (!tout.ok) { Serial.println("ok pmt: no 32KB window for inflate"); tmp.close(); pm.close(); return; }
+  const long raw = inf::gunzip(tin, tout);
+  const bool wrote = tout.flush();
+  tmp.close(); pm.close();
+  const uint32_t t_inf = millis() - t0;
+  if (!wrote) { Serial.println("ok pmt: write failed (card full?)"); return; }
+  if (raw < 0) { Serial.printf("ok pmt: inflate err %ld\n", raw); return; }
+  // Draw the decompressed raw MVT (the existing path)
+  SdSource rawsrc;
+  if (!rawsrc.open("/vt/_tmp.pbf")) { Serial.println("ok pmt: reopen failed"); return; }
+  uint16_t *fb = (uint16_t *)frame.getBuffer();
+  VtRender r(fb, VW, VH);
+  r.setSwap(true);
+  r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
+  r.renderLayer(rawsrc, "landcover");
+  r.renderLayer(rawsrc, "landuse");
+  r.renderLayer(rawsrc, "park");
+  r.renderLayer(rawsrc, "water");
+  r.renderLayer(rawsrc, "waterway");
+  r.renderLayer(rawsrc, "building");
+  r.renderLayer(rawsrc, "transportation");
+  r.renderLayer(rawsrc, "boundary");
+  const uint32_t t_draw = millis() - t0 - t_inf;
+  frame.pushSprite(0, 0);
+  rawsrc.close();
+  dirty = false;
+  Serial.printf("ok pmt %d/%d/%d off=%llu len=%u raw=%ld inflate=%ums draw=%ums maxblock=%u\n",
+                z, x, y, (unsigned long long)off, len, raw, (unsigned)t_inf, (unsigned)t_draw,
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
+static void consoleVtRender(const char *cmd) {
+  // **Full end-to-end draw.** Paints an SD tile onto the frame sprite and out to the LCD. Can be captured with esprec
+  if (!sdReady) { Serial.println("ok vtrender: needs SD"); return; }
+  SdSource src;
+  if (!src.open(cmd + 9)) { Serial.println("ok vtrender: open failed"); return; }
+  uint16_t *fb = (uint16_t *)frame.getBuffer();
+  VtRender r(fb, VW, VH);
+  // **The sprite holds byte-swapped pixels,** so colors are also swapped on write (makes readback/display correct)
+  auto SW = [](uint16_t c) -> uint16_t { return (uint16_t)((c << 8) | (c >> 8)); };
+  const uint32_t t0 = millis();
+  r.setSwap(true);
+  r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
+  r.renderLayer(src, "landcover");
+  r.renderLayer(src, "landuse");
+  r.renderLayer(src, "park");
+  r.renderLayer(src, "water");
+  r.renderLayer(src, "waterway");
+  r.renderLayer(src, "building");
+  r.renderLayer(src, "transportation");
+  r.renderLayer(src, "boundary");
+  const uint32_t ms = millis() - t0;
+  frame.pushSprite(0, 0);
+  src.close();
+  dirty = false;                              // Left on screen until the next input (not cleared by map redraw)
+  Serial.printf("ok vtrender %s %ums maxblock=%u\n", cmd + 9, (unsigned)ms,
+                (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+
+static void consoleWigle(const char *cmd) {
+  const char *a = cmd + 5;
+  while (*a == ' ') a++;
+  if (!strncmp(a, "key ", 4)) {
+    char name[64], token[128];
+    if (wigleParseKey(a + 4, name, sizeof(name), token, sizeof(token))) {
+      wigleSetKey(name, token);
+      // **The token itself is never returned.** Only the name and its length (avoids leaking the key over serial)
+      Serial.printf("ok wigle key set name=%s token=%dchars\n", name, (int)strlen(token));
+    } else {
+      Serial.println("ok wigle key: expected name:token");
+    }
+    return;
+  }
+  if (!strncmp(a, "clear", 5)) { wigleClearKey(); Serial.println("ok wigle cleared"); return; }
+  if (!strncmp(a, "locate", 6)) { doWigleLocate(); return; }
+  if (!strncmp(a, "import", 6)) {
+    Serial.printf("ok wigle import %d\n", (int)wigleImportFromSd());
+    return;
+  }
+  // Default is a status dump. The key's contents are never printed
+  String nm, tk;
+  wigleGetKey(nm, tk);
+  Serial.printf("ok wigle key=%d name=%s tokenlen=%d\n",
+                (int)wigleHasKey(), nm.c_str(), tk.length());
+}
+
 static void handleCommand(const char *cmd) {
   // **Feed in keys.** Since the keyboard can only be pressed by hand, serial input is routed
   // through the same path. Combined with screenshots,
   // **the entire keybinding set can be verified from the host side alone**
   // Anything starting with `:` (like `:intro`) is **routed through the same path as the keyboard**
   if (cmd[0] == ':') { runEx(cmd + 1); Serial.printf("ok %s\n", cmd); return; }
-  // Wi-Fi configuration. **Tab-separated** because SSIDs and passwords can contain spaces.
-  // **The password is never included in the response**
-  if (!strncmp(cmd, "wifi", 4)) {
-    const char *a = cmd + 4;
-    while (*a == ' ') a++;
-    if (!strncmp(a, "list", 4)) {
-      const int n2 = wifiCount();
-      Serial.printf("ok wifi %d stored\n", n2);
-      for (int i = 0; i < n2; i++) {
-        String ss, pp;
-        if (wifiGet(i, ss, pp))
-          Serial.printf("  %d %s (pass %d chars)\n", i, ss.c_str(), pp.length());
-      }
-      return;
-    }
-    if (!strncmp(a, "clear", 5)) { wifiClear(); Serial.println("ok wifi cleared"); return; }
-    // **Connect immediately after configuring, without rebooting.** Needed by the on-device setup UI too.
-    // **Calls the same path as the UI (wifiConnectTo) directly.** Returns the failure code too
-    if (!strncmp(a, "to ", 3)) {
-      const String want(a + 3);
-      String ss, pp; bool found = false;
-      for (int i = 0, n2 = wifiCount(); i < n2; i++)
-        if (wifiGet(i, ss, pp) && ss == want) { found = true; break; }
-      if (!found) { Serial.printf("ok wifi to %s: not stored\n", want.c_str()); return; }
-      wifiLastReason = -1;
-      setNetReady(wifiConnectTo(ss, pp));
-      dirty = true;
-      Serial.printf("ok wifi to %s net=%d status=%d reason=%d ip=%s\n", ss.c_str(),
-                    (int)netReady, wifiLastStatus, wifiLastReason,
-                    WiFi.localIP().toString().c_str());
-      return;
-    }
-    if (!strncmp(a, "connect", 7)) {
-      WiFi.disconnect();
-      setNetReady(connectWiFi());
-      dirty = true;
-      Serial.printf("ok wifi connect net=%d ip=%s\n", (int)netReady,
-                    WiFi.localIP().toString().c_str());
-      return;
-    }
-    // Returns the scan results and current selection. Needed to drive the UI reliably
-    if (!strncmp(a, "aps", 3)) {
-      Serial.printf("ok wifi aps n=%d sel=%d\n", scanN, scanSel);
-      for (int i = 0; i < scanN; i++)
-        Serial.printf("  %d %c %s %d\n", i, wifiMark(scanSsid[i]),
-                      scanSsid[i].c_str(), scanRssi[i]);
-      return;
-    }
-    if (!strncmp(a, "export", 6)) {
-      const int w = wifiExportToSd();
-      Serial.printf("ok wifi export %d -> %s\n", w, WIFI_FILE);
-      return;
-    }
-    if (!strncmp(a, "import", 6)) {
-      const int got = wifiImportFromSd();
-      Serial.printf("ok wifi import %d\n", got);
-      return;
-    }
-    if (!strncmp(a, "add ", 4)) {
-      const char *arg = a + 4;
-      const char *tab = strchr(arg, '\t');
-      if (!tab) { Serial.println("ok wifi add needs SSID<TAB>PASS"); return; }
-      wifiAdd(String(arg).substring(0, tab - arg), String(tab + 1));
-      Serial.printf("ok wifi add (now %d stored)\n", wifiCount());
-      return;
-    }
-    Serial.println("ok wifi list|add|clear|import|export|connect");
-    return;
-  }
-  // **Hit an arbitrary URL through the same path as tile fetching.** Used to confirm the User-Agent
-  // is actually being sent, and to diagnose the tile server on-site
-  // Lists and switches sources. **No automatic failover** (a deliberate policy change)
-  if (!strncmp(cmd, "maps", 4)) {
-    const char *a = cmd + 4;
-    while (*a == ' ') a++;
-    if (!strncmp(a, "use ", 4)) {
-      const int i = atoi(a + 4);       // **Referenced by index.** No nicknames
-      if (i < 0 || i >= mapN) { Serial.println("ok maps: out of range"); return; }
-      if (!srcUsable(i)) { Serial.println("ok maps: needs SD (tls fragments the heap)"); return; }
-      srcActive = i; mapsSaveSel(); dirty = true;
-      char h[64], st[40];
-      mapHost(i, h, sizeof(h)); mapStyle(i, st, sizeof(st));
-      Serial.printf("ok maps use %d %s %s\n", i, h, mapUrlStyleLabel(st));
-      return;
-    }
-    if (!strncmp(a, "reload", 6)) {
-      const int got = mapsLoadFromSd();
-      if (mapsSel >= mapN) mapsSel = mapN ? mapN - 1 : 0;
-      Serial.printf("ok maps reload %d\n", got);
-      return;
-    }
-    if (!strncmp(a, "reset", 5)) {
-      const int got = mapsReset();
-      Serial.printf("ok maps reset %d bak=%d %s\n", got, (int)mapsBakOk, MAPS_BAK);
-      return;
-    }
-    if (!strncmp(a, "sync", 4)) {
-      Serial.printf("ok maps sync %d (file v%d -> v%d)\n",
-                    mapsSyncBuiltins(), mapsFileVersion(), MAPS_VERSION);
-      return;
-    }
-    if (!strncmp(a, "write", 5)) {
-      Serial.printf("ok maps write %d\n", (int)mapsWriteDefault());
-      return;
-    }
-    Serial.printf("ok maps active=%d n=%d\n", srcActive, mapN);
-    for (int i = 0; i < mapN; i++) {
-      char h[64], st[40];
-      mapHost(i, h, sizeof(h)); mapStyle(i, st, sizeof(st));
-      Serial.printf("  %2d %c %-24s %-18s tls=%d %s\n", i, i == srcActive ? '>' : ' ',
-                    h, mapUrlStyleLabel(st),
-                    (int)mapSrc[i].tls, srcUsable(i) ? "" : "needs SD");
-    }
-    return;
-  }
+  if (!strncmp(cmd, "wifi", 4)) { consoleWifi(cmd); return; }
+  if (!strncmp(cmd, "maps", 4)) { consoleMaps(cmd); return; }
   // ---- Verification of the vector-tile port (stage 3: stream-decode from SD, measure RAM) ----
   if (!strncmp(cmd, "dl ", 3)) {
-    // **Save a URL to SD (general purpose).** Example: dl http://192.168.100.87:8000/x /map.pmtiles
+    // **Save a URL to SD (general purpose).** Example: dl http://192.0.2.1:8000/x /map.pmtiles
     if (!sdReady) { Serial.println("ok dl: needs SD"); return; }
     char url[128], path[40];
     if (sscanf(cmd + 3, "%127s %39s", url, path) != 2) { Serial.println("ok dl: url path"); return; }
@@ -1736,62 +1925,8 @@ static void handleCommand(const char *cmd) {
     Serial.printf("ok dl %s %d B\n", path, wrote);
     return;
   }
-  if (!strncmp(cmd, "vtfetch ", 8)) {
-    // Fetch raw MVT from tile.yuiseki.net to SD (http; no TLS needed, so heap headroom is comfortable).
-    // Args: "z x y"
-    int z, x, y;
-    if (sscanf(cmd + 8, "%d %d %d", &z, &x, &y) != 3) { Serial.println("ok vtfetch: z x y"); return; }
-    if (!sdReady) { Serial.println("ok vtfetch: needs SD"); return; }
-    SD.mkdir("/vt");
-    char url[96], path[40];
-    snprintf(url, sizeof(url), "http://tile.yuiseki.net/data/v3/%d/%d/%d.pbf", z, x, y);
-    snprintf(path, sizeof(path), "/vt/%d_%d_%d.pbf", z, x, y);
-    WiFiClient c2; HTTPClient h2;
-    if (!h2.begin(c2, url)) { Serial.println("ok vtfetch: begin failed"); return; }
-    h2.setUserAgent(TILE_UA);
-    h2.setTimeout(20000);
-    const int code = h2.GET();
-    if (code != HTTP_CODE_OK) { Serial.printf("ok vtfetch code=%d\n", code); h2.end(); return; }
-    File wf = SD.open(path, FILE_WRITE);
-    const int wrote = wf ? h2.writeToStream(&wf) : -1;
-    if (wf) wf.close();
-    h2.end();
-    Serial.printf("ok vtfetch %s %d B\n", path, wrote);
-    return;
-  }
-  if (!strncmp(cmd, "vt ", 3)) {
-    if (!sdReady) { Serial.println("ok vt: needs SD"); return; }
-    // **Can it be walked without loading the whole thing?** Reports heap / maxblock before and after walking
-    struct VtProbe : vtile::Sink {
-      long feats = 0, parts = 0; int maxRing = 0; int layers = 0;
-      bool wantLayer(const char *n) override {
-        return strcmp(n, "poi") && strcmp(n, "housenumber");
-      }
-      void beginLayer(const char *, int) override { layers++; }
-      void feature(vtile::GeomType, const vtile::Tags &) override { feats++; }
-      void part(const vtile::Pt *, int k, vtile::GeomType, bool) override {
-        parts++; if (k > maxRing) maxRing = k;
-      }
-    } probe;
-    SdSource src;
-    if (!src.open(cmd + 3)) { Serial.println("ok vt: open failed"); return; }
-    const uint32_t h0 = ESP.getFreeHeap();
-    const uint32_t b0 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    const uint32_t t0 = millis();
-    vtile::walk(src, probe);
-    const uint32_t ms = millis() - t0;
-    const uint32_t h1 = ESP.getFreeHeap();
-    const uint32_t b1 = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    src.close();
-    Serial.printf("ok vt %s size=%u layers=%d feats=%ld parts=%ld maxRing=%d %ums\n",
-                  cmd + 3, (unsigned)src.size(), probe.layers, probe.feats, probe.parts,
-                  probe.maxRing, (unsigned)ms);
-    // **Confirms the heap isn't consumed while walking** (evidence it's not loading everything)
-    Serial.printf("   heap %u->%u (d=%d)  maxblock %u->%u (d=%d)\n",
-                  (unsigned)h0, (unsigned)h1, (int)(h1 - h0),
-                  (unsigned)b0, (unsigned)b1, (int)(b1 - b0));
-    return;
-  }
+  if (!strncmp(cmd, "vtfetch ", 8)) { consoleVtFetch(cmd); return; }
+  if (!strncmp(cmd, "vt ", 3)) { consoleVt(cmd); return; }
   if (!strncmp(cmd, "center ", 7)) {
     double la, lo;
     if (sscanf(cmd + 7, "%lf %lf", &la, &lo) != 2) { Serial.println("ok center: lat lon"); return; }
@@ -1810,123 +1945,11 @@ static void handleCommand(const char *cmd) {
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     return;
   }
-  if (!strncmp(cmd, "pmt ", 4)) {
-    // **Off-grid rendering.** Looks up (z,x,y) from SD's /map.pmtiles and draws it. No network needed
-    if (!sdReady) { Serial.println("ok pmt: needs SD"); return; }
-    int z, x, y;
-    if (sscanf(cmd + 4, "%d %d %d", &z, &x, &y) != 3) { Serial.println("ok pmt: z x y"); return; }
-    SdSource pm;
-    if (!pm.open("/map.pmtiles")) { Serial.println("ok pmt: no /map.pmtiles"); return; }
-    pmt::Archive arc(pm);
-    if (!arc.open()) { Serial.println("ok pmt: bad header"); pm.close(); return; }
-    // What the device thinks it is holding. A split planet is 39 chunks and
-    // 77 GiB; anything else here is the actual problem, not the lookup.
-    Serial.printf("ok pmt: src chunks=%d total=%llu (%.2f GiB) zrange=%u..%u\n",
-                  pm.ch.nChunks, (unsigned long long)pm.ch.size(),
-                  (double)pm.ch.size() / 1073741824.0,
-                  arc.header().min_zoom, arc.header().max_zoom);
-    uint64_t off; uint32_t len;
-    if (!arc.locate((uint8_t)z, x, y, off, len)) {
-      // "could not look" and "nothing there" are different answers.
-      Serial.println(pmt::lastWasLowMemory() ? "ok pmt: out of memory for the directory window"
-                                             : "ok pmt: tile not found");
-      pm.close(); return;
-    }
-    const uint32_t t0 = millis();
-    // Stream-decompress the tile (gzip) to a temp file on SD (can't seek, so it's dropped to a file first).
-    // **map.pmtiles is never opened twice** (a duplicate handle to the same file corrupts ESP32's SD implementation).
-    // Since Archive has already returned off/len, its File is reused as the range input
-    SD.mkdir("/vt");
-    File tmp = SD.open("/vt/_tmp.pbf", FILE_WRITE);
-    if (!tmp) { Serial.println("ok pmt: tmp open failed"); pm.close(); return; }
-    SdRangeInput tin(pm.ch, off, len);
-    SdRingOutput tout(tmp);
-    if (!tout.ok) { Serial.println("ok pmt: no 32KB window for inflate"); tmp.close(); pm.close(); return; }
-    const long raw = inf::gunzip(tin, tout);
-    const bool wrote = tout.flush();
-    tmp.close(); pm.close();
-    const uint32_t t_inf = millis() - t0;
-    if (!wrote) { Serial.println("ok pmt: write failed (card full?)"); return; }
-    if (raw < 0) { Serial.printf("ok pmt: inflate err %ld\n", raw); return; }
-    // Draw the decompressed raw MVT (the existing path)
-    SdSource rawsrc;
-    if (!rawsrc.open("/vt/_tmp.pbf")) { Serial.println("ok pmt: reopen failed"); return; }
-    uint16_t *fb = (uint16_t *)frame.getBuffer();
-    VtRender r(fb, VW, VH);
-    r.setSwap(true);
-    r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
-    r.renderLayer(rawsrc, "landcover");
-    r.renderLayer(rawsrc, "landuse");
-    r.renderLayer(rawsrc, "park");
-    r.renderLayer(rawsrc, "water");
-    r.renderLayer(rawsrc, "waterway");
-    r.renderLayer(rawsrc, "building");
-    r.renderLayer(rawsrc, "transportation");
-    r.renderLayer(rawsrc, "boundary");
-    const uint32_t t_draw = millis() - t0 - t_inf;
-    frame.pushSprite(0, 0);
-    rawsrc.close();
-    dirty = false;
-    Serial.printf("ok pmt %d/%d/%d off=%llu len=%u raw=%ld inflate=%ums draw=%ums maxblock=%u\n",
-                  z, x, y, (unsigned long long)off, len, raw, (unsigned)t_inf, (unsigned)t_draw,
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    return;
-  }
-  if (!strncmp(cmd, "vtrender ", 9)) {
-    // **Full end-to-end draw.** Paints an SD tile onto the frame sprite and out to the LCD. Can be captured with esprec
-    if (!sdReady) { Serial.println("ok vtrender: needs SD"); return; }
-    SdSource src;
-    if (!src.open(cmd + 9)) { Serial.println("ok vtrender: open failed"); return; }
-    uint16_t *fb = (uint16_t *)frame.getBuffer();
-    VtRender r(fb, VW, VH);
-    // **The sprite holds byte-swapped pixels,** so colors are also swapped on write (makes readback/display correct)
-    auto SW = [](uint16_t c) -> uint16_t { return (uint16_t)((c << 8) | (c >> 8)); };
-    const uint32_t t0 = millis();
-    r.setSwap(true);
-    r.clear((uint16_t)((VtRender::background() << 8) | (VtRender::background() >> 8)));
-    r.renderLayer(src, "landcover");
-    r.renderLayer(src, "landuse");
-    r.renderLayer(src, "park");
-    r.renderLayer(src, "water");
-    r.renderLayer(src, "waterway");
-    r.renderLayer(src, "building");
-    r.renderLayer(src, "transportation");
-    r.renderLayer(src, "boundary");
-    const uint32_t ms = millis() - t0;
-    frame.pushSprite(0, 0);
-    src.close();
-    dirty = false;                              // Left on screen until the next input (not cleared by map redraw)
-    Serial.printf("ok vtrender %s %ums maxblock=%u\n", cmd + 9, (unsigned)ms,
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    return;
-  }
-  if (!strncmp(cmd, "wigle", 5)) {
-    const char *a = cmd + 5;
-    while (*a == ' ') a++;
-    if (!strncmp(a, "key ", 4)) {
-      char name[64], token[128];
-      if (wigleParseKey(a + 4, name, sizeof(name), token, sizeof(token))) {
-        wigleSetKey(name, token);
-        // **The token itself is never returned.** Only the name and its length (avoids leaking the key over serial)
-        Serial.printf("ok wigle key set name=%s token=%dchars\n", name, (int)strlen(token));
-      } else {
-        Serial.println("ok wigle key: expected name:token");
-      }
-      return;
-    }
-    if (!strncmp(a, "clear", 5)) { wigleClearKey(); Serial.println("ok wigle cleared"); return; }
-    if (!strncmp(a, "locate", 6)) { doWigleLocate(); return; }
-    if (!strncmp(a, "import", 6)) {
-      Serial.printf("ok wigle import %d\n", (int)wigleImportFromSd());
-      return;
-    }
-    // Default is a status dump. The key's contents are never printed
-    String nm, tk;
-    wigleGetKey(nm, tk);
-    Serial.printf("ok wigle key=%d name=%s tokenlen=%d\n",
-                  (int)wigleHasKey(), nm.c_str(), tk.length());
-    return;
-  }
+  if (!strncmp(cmd, "pmt ", 4)) { consolePmt(cmd); return; }
+  if (!strncmp(cmd, "vtrender ", 9)) { consoleVtRender(cmd); return; }
+  if (!strncmp(cmd, "wigle", 5)) { consoleWigle(cmd); return; }
+  // **Hit an arbitrary URL through the same path as tile fetching.** Used to confirm the User-Agent
+  // is actually being sent, and to diagnose the tile server on-site
   if (!strncmp(cmd, "httpget ", 8)) {
     WiFiClient c2;
     HTTPClient h2;
@@ -2046,22 +2069,9 @@ static void handleCommand(const char *cmd) {
                   (int)gpsSmoothing, GPS_SMOOTH_ALPHA, GPS_SMOOTH_DEADBAND_M);
     return;
   }
-  if (!strncmp(cmd, "gps fake", 8)) {
-    const int q = atoi(cmd + 8);
-    gpsFake = (q >= 1) ? q : 1;
-    gpsFixQ = gpsFake;
-    gpsSatsUsed = (gpsFake == 6) ? 4 : 12;
-    gpsBaud = gpsBaud ? gpsBaud : 115200;
-    // **Placed at the current map center.** A fixed coordinate would put the marker off-screen
-    // and invisible while looking elsewhere
-    worldToLatLon(wx18, wy18, ZREF, &gpsLat, &gpsLon);
-    gpsValid = true; gpsLastFixMs = millis(); dirty = true;
-    Serial.printf("ok gps fake q=%d sats=%d\n", gpsFixQ, gpsSatsUsed);
-    return;
-  }
-  if (!strcmp(cmd, "gps real")) {
-    gpsFake = 0; gpsValid = false; gpsFixQ = 0; gpsSmoothReset(&gpsSm); dirty = true;
-    Serial.println("ok gps real");
+  if (!strncmp(cmd, "gps fake", 8) || !strcmp(cmd, "gps real")) {
+    gpsCommand(cmd + 4);
+    Serial.printf("ok %s: q=%d lat=%.5f lon=%.5f\n", exMsg, gpsFixQ, gpsLat, gpsLon);
     return;
   }
   if (!strcmp(cmd, "esprec shot") || !strcmp(cmd, "shot") ||
@@ -2106,7 +2116,7 @@ static void serialPoll() {
 //   zc = close a fold = hide detail = zoom out
 //   zi = toggles the info bar. **vim's zi toggles foldenable,** which fits
 //        the "toggle how things are displayed" meaning within the z-series.
-//        It used to sit on plain `i`, but that's insert in vim, so it was moved off (per the author's own observation)
+//        It used to sit on plain `i`, but that's insert in vim, so it was moved off
 // Pressing z holds it pending, resolved by the next key. Times out after 2
 // seconds so a held key doesn't get stuck
 static char pendingPrefix = 0;
@@ -2141,7 +2151,7 @@ static void handleChar(char c) {
 
   // **Both `z` and `g` are prefixes.** In vim, neither does anything alone and both wait for the next key
   // (`g` is the entry point for gg gj gU gv gt gf gd g; ...).
-  // Binding either to a standalone action would block off that whole family of commands (per the author's own observation)
+  // Binding either to a standalone action would block off that whole family of commands
   if (pendingPrefix) {
     const char pfx = pendingPrefix;
     pendingPrefix = 0;
@@ -2239,7 +2249,7 @@ void setup() {
   M5.Display.setCursor(6, 66);  M5.Display.print(OSM_CREDIT);
   M5.Display.setCursor(6, 80);  M5.Display.print("ODbL 1.0");
   M5.Display.setCursor(6, 94);  M5.Display.print(OSM_URL);
-  M5.Display.setCursor(6, 116); M5.Display.print("press ? for licences");
+  M5.Display.setCursor(6, 116); M5.Display.print("type :intro for licences");
   delay(1800);
 
   banner("sd...");
