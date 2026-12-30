@@ -93,7 +93,7 @@ static const size_t RAM_TILE_LIMIT = 128 * 1024;
 // Given a 240x135 screen with two status bars already, **splash + an About screen (`:intro`)** was chosen.
 // That satisfies the requirement with zero ongoing screen real estate.
 // **The version string lives here only.** It also appears in the UA, so maintaining it in two places would always drift
-#define APP_VER_STR "0.2.0"
+#define APP_VER_STR "0.2.1"
 static const char *APP_NAME  = "Cardputer Maps";
 // **User-Agent for tile requests.** OSM's own Tile Usage Policy
 // requires "send a User-Agent that clearly identifies your application," and
