@@ -10,13 +10,19 @@ draws the map itself, anywhere on Earth, with the radio switched off.
 
 ## From the whole world to one airport
 
-| ![The world at zoom 0](images/zoom-world.png)<br>**The world**, zoom 0 | ![Japan at zoom 4](images/zoom-country.png)<br>**The country**, zoom 4 |
+| ![The world at zoom 0](images/zoom-world.en.png)<br>**World**, zoom 0 | ![Japan at zoom 4](images/zoom-japan.en.png)<br>**Japan**, zoom 4 |
 |:---:|:---:|
-| ![Greater Tokyo at zoom 8](images/zoom-region.png)<br>**The region**, zoom 8 | ![Haneda Airport at zoom 12](images/zoom-airport.png)<br>**The neighbourhood**, zoom 12 |
+| ![Tokyo at zoom 8](images/zoom-tokyo.en.png)<br>**Tokyo**, zoom 8 | ![Haneda Airport at zoom 12](images/zoom-airport.en.png)<br>**Airport**, zoom 12 |
 
 Real frames from the device, enlarged three times. The red dot is the position,
 simulated here at Haneda Airport with `:gps fake haneda`, which is why the top bar
 says `sim`. With a GPS receiver attached it says `gps`, and the dot is where you are.
+
+The same places with `:lang ja`:
+
+| ![The world in Japanese](images/zoom-world.ja.png) | ![Japan in Japanese](images/zoom-japan.ja.png) |
+|:---:|:---:|
+| ![Tokyo in Japanese](images/zoom-tokyo.ja.png) | ![Haneda Airport in Japanese](images/zoom-airport.ja.png) |
 
 ## Why it is fun
 
@@ -29,6 +35,8 @@ says `sim`. With a GPS receiver attached it says `gps`, and the dot is where you
   to go to where you are, `:` for commands.
 * **It knows where it is.** GPS outdoors, which also sets the clock. Indoors,
   `:wigle` estimates the position from nearby Wi-Fi access points.
+* **It speaks your language.** Place names are in English by default. `:lang ja`,
+  `:lang de` or `:lang fr` switches them, offline, wherever OpenStreetMap has the name.
 * **It gets faster as you use it.** Each tile is drawn once and kept on the card.
 * **It goes online if you want it to.** Raster tiles over Wi-Fi from a list of
   servers you can edit, also kept on the card.
@@ -81,6 +89,8 @@ not form a usable cross on its key matrix.
 | `:wifi` | Set up Wi-Fi on the device |
 | `:wigle` | Estimate the position from Wi-Fi access points |
 | `:gps fake <place>` | [Simulate a position](#simulating-a-position); `:gps real` ends it |
+| `:lang <code>` | [Language of the place names](#language-and-clock): `en`, `ja`, `de`... |
+| `:tz <offset>` | Set the clock's offset from UTC, like `+9` or `-3:30` |
 | `:log` | Start or stop a GPS track log |
 | `:gpx` | Convert the last track log to GPX |
 | `:ss` | Save a screenshot to the card |
@@ -185,7 +195,7 @@ split -b 2147483648 -d -a 3 planet.pmtiles /path/to/sd/map.pmtiles.
 ```
 
 The card layout is just the pieces at the root. There are no font files to
-place: Japanese labels use a font built into the firmware.
+place: labels use a font built into the firmware.
 
 ```
 /
@@ -230,6 +240,17 @@ so the clock is set with no network and timestamps are correct off the grid. The
 raw position is smoothed before display to reduce jitter, and the marker is
 drawn in a different colour when the fix cannot be trusted.
 
+### Language and clock
+
+Both are remembered over a restart.
+
+* `:lang en` takes any two or three letter code that OpenStreetMap uses. Where a place has
+  no name in that language, a name in Latin letters is shown. The built in font has
+  Latin, Japanese and Cyrillic letters. Accents are dropped (São Paulo reads "Sao
+  Paulo"), and scripts such as Hangul, Arabic or Thai cannot be drawn.
+* `:tz +9` sets the clock. Until then it shows UTC, and says so. There is no automatic
+  daylight saving time.
+
 ### Simulating a position
 
 For a demo, a screenshot, or trying the map at your desk:
@@ -269,7 +290,7 @@ No stage of the render holds a whole map tile in RAM.
 
 * Map data: © OpenStreetMap contributors, under the Open Database License (ODbL).
 * Tile schema: OpenMapTiles. Tile archive format: PMTiles.
-* Japanese label font: the font built into M5GFX.
+* Label font: the font built into M5GFX.
 * WiGLE: use of the WiGLE API and database is subject to WiGLE's terms.
 * This project's firmware: Apache-2.0. See `LICENSE` and `NOTICE`.
 
