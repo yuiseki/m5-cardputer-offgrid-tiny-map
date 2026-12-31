@@ -64,7 +64,7 @@ free. Cards up to 32 GB normally come as FAT32.
    ```
 
    If no serial port shows up, hold the `G0` button while plugging in the USB cable.
-2. Download [map.pmtiles](https://z.yuiseki.net/static/cardputer-adv/planet-z0-8/map.pmtiles)
+2. Download [map.pmtiles](https://z.yuiseki.net/static/m5-cardputer-adv/planet-z0-8/map.pmtiles)
    (681 MB) and copy it to the top of the card, under that name.
    © [OpenMapTiles](https://openmaptiles.org/), © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 3. Insert the card with the power off, and switch on. The whole world is there.
