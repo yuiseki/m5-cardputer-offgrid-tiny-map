@@ -37,7 +37,9 @@ And in other colours, with `:style dark` and `:style red`:
   heap is free while the map runs. Every stage streams, and no map tile is ever held
   whole in RAM.
 * **It is a real keyboard, so it is vim.** `hjkl` to pan, `zo` and `zc` to zoom, `gg`
-  to go to where you are, `:` for commands.
+  to go to where you are, `/` to search, `:` for commands.
+* **It finds places by name, offline.** `/` looks through 6.5 million of them in about a
+  third of a second, [by the importance they have in Wikipedia](#searching-for-places).
 * **It knows where it is.** GPS outdoors, which also sets the clock. Indoors,
   `:wigle` estimates the position from nearby Wi-Fi access points.
 * **It speaks your language.** Place names are in English by default. `:lang ja`,
@@ -115,6 +117,8 @@ not form a usable cross on its key matrix.
 | `r` | Redraw |
 | `Enter` | Send a screenshot over serial |
 | `esc` | Turn the screen off; any key turns it back on |
+| `/` | [Search for a place](#searching-for-places) |
+| `n` / `N` | Go to the next / previous match |
 | `:` | Open the command line |
 
 `z` and `g` are prefixes that wait for the next key, exactly as in vim.
@@ -135,6 +139,24 @@ not form a usable cross on its key matrix.
 | `:ss` | Save a screenshot to the card |
 | `:vtclear` | Clear the rendered tile cache |
 | `:intro` | Show attribution and license |
+
+### Searching for places
+
+Type `/` and the beginning of a name. The matches appear as you type: whole names first, then
+by importance, with what and where each one is. `;` and `.` choose, `Enter` goes there, and
+`n` and `N` go on to the other matches, as in vim. `esc` goes back to the map. With `fn`,
+those keys are the arrows printed on them, and pan the map.
+
+| `/umeda` | `/springf` | `n` |
+|:---:|:---:|:---:|
+| ![Places that start with umeda](images/find-list.ja.png) | ![Places that start with springf](images/find-list.en.png) | ![The place, with a pin](images/find-pin.en.png) |
+
+* Names are typed in Latin letters, whatever script they are written in: `umeda` for 梅田,
+  `munchen` or `munich` for München. Spaces and accents do not matter.
+* Japanese names are found by their reading, both as on signs and as the kana are written:
+  `osaka` and `oosaka`, `tokyo` and `toukyou`. That includes every town area in the country,
+  down to `umeda1` for 梅田一丁目.
+* This works offline, from [one file on the card](#names-to-search).
 
 The device boots at zoom 0 over latitude 0, longitude 0, showing the whole
 world, and you fly in from there.
@@ -288,6 +310,24 @@ a few comparisons for each feature.
 Every style keeps its own drawn tiles on the card, so the first look at a place takes a few
 seconds for each style and going back to one is instant. `:vtclear` removes them all.
 
+### Names to search
+
+`/` needs the file `places.idx` at the top of the card:
+[download it](https://z.yuiseki.net/static/m5-cardputer-adv/places/places.idx) (254 MB), or make
+it from OpenStreetMap with `tools/make-places.py`, whose first lines say how. With
+`--min-score 100` it holds cities, towns and the larger stations only, for a small card.
+
+A card reader is the quickest way to put it there. Without one, the device can fetch it over
+Wi-Fi, when this is typed into its serial console. From far away that can take an hour or two:
+
+```
+dl http://z.yuiseki.net/static/m5-cardputer-adv/places/places.idx /places.idx
+```
+
+It is a tree of 2 KB blocks sorted by name, and each branch carries the highest importance
+below it. So the device reads about ten blocks for a search among 6.5 million names, and
+needs 7 KB of memory while it does.
+
 ### Online raster tiles (optional)
 
 Without a `planet.pmtiles`, the firmware can also fetch standard raster tiles
@@ -369,6 +409,10 @@ No stage of the render holds a whole map tile in RAM.
 
 * Map data: © OpenStreetMap contributors, under the Open Database License (ODbL).
 * Tile schema: OpenMapTiles. Tile archive format: PMTiles.
+* Names to search: © OpenStreetMap contributors (ODbL), with names from Wikidata (CC0), the
+  readings of Japanese town areas from the Address Base Registry of the Digital Agency of Japan
+  (CC BY 4.0, edited), regions from Natural Earth, and the importance computed by
+  [Nominatim](https://nominatim.org/) from Wikipedia. `places.idx` is under the ODbL.
 * Label font: the font built into M5GFX.
 * WiGLE: use of the WiGLE API and database is subject to WiGLE's terms.
 * This project's firmware: Apache-2.0. See `LICENSE` and `NOTICE`.
