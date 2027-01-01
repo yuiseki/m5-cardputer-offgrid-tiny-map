@@ -3,6 +3,7 @@
 // Nothing here knows how main.cpp is put together beyond what a scenario needs;
 // see support/device.h for how it runs on the host and test/fakes for the board.
 #include "support/device.h"
+#include "support/places.h"
 
 using namespace dev;
 
@@ -221,7 +222,7 @@ static void panAndZoom() {
   boot(); zoom = 5; cmd("center 35 139");
   const int32_t x = wx18, y = wy18, d = 48 << (18 - 5);
   type("l"); EQ(wx18, x + d); type("h"); EQ(wx18, x);
-  type("/"); EQ(wx18, x + d); type(","); EQ(wx18, x);
+  type("l"); type(","); EQ(wx18, x);
   type("j"); EQ(wy18, y + d); type("k"); EQ(wy18, y);
   type("."); EQ(wy18, y + d); type(";"); EQ(wy18, y);
   for (char c : std::string("wasd")) type(std::string(1, c));  // deliberately unbound
@@ -632,6 +633,30 @@ static void stylesFromTheCard() {
   ex("style cut"); EQS(gStyle, "cut"); zoom = 2; dirty = true; settle(); OK(onScreen("style file damaged")); OK(!onScreen("low mem"));
   fake::card.nodes.erase("/styles/cut.tms"); styleLoad(); EQS(gStyle, "");      // gone: the built-in colours
 }
+// `/` finds places by name, without any network
+static void findsPlaces() {
+  fake::card.put("/map.pmtiles", world(3, worldTile()));
+  boot(true, false); zoom = 2; cmd("center 0 0");
+  type("/"); EQ(uiMode, UI_MAP); OK(onScreen("find: no /places.idx"));      // no file: said, and nothing else happens
+  type("n"); EQ(zoom, 2);
+  fake::card.put("/places.idx", mk::build({{"umeda", "Umeda", "\xE6\xA2\x85\xE7\x94\xB0", 120, PlaceIndex::Station, 1, 34.7030, 135.4980}, {"ume", "Ume", "", 90, PlaceIndex::Town, 0, 10, 20},
+    {"umea", "Umea", "", 180, PlaceIndex::City, 0, 63.8258, 20.2630}, {"springfield", "Springfield", "", 150, PlaceIndex::City, 0, 39.7990, -89.6440}}));
+  type("/"); EQ(uiMode, UI_FIND); OK(onScreen("/_")); OK(onScreen("type a place"));
+  type("ume"); OK(onScreen("/ume_")); OK(onScreen("Ume")); OK(onScreen("Umea")); OK(onScreen("Umeda")); OK(onScreen("station Osaka, JP")); EQ(findN, 3);
+  EQS(findHits[0].latin, "Ume"); EQS(findHits[1].latin, "Umea");            // the whole name first, then by importance
+  type("x"); OK(onScreen("nothing found")); enter(); EQ(uiMode, UI_FIND); del(); EQ(findN, 3);
+  type("..."); EQ(findSel, 2); type(";"); EQ(findSel, 1); enter();
+  double lat, lon; auto here = [&] { worldToLatLon(wx18, wy18, ZREF, &lat, &lon); };
+  EQ(uiMode, UI_MAP); EQ(zoom, 11); here(); OK(fabs(lat - 63.8258) < 1e-3 && fabs(lon - 20.2630) < 1e-3); OK(onScreen("2/3 Umea")); OK(finder == nullptr);
+  EQ(frame.at(120, mapTop() + mapH() / 2 - 11), TFT_WHITE);                // the pin
+  type("n"); EQ(zoom, 15); here(); OK(fabs(lat - 34.7030) < 1e-3); type("n"); here(); OK(fabs(lat - 10) < 1e-3); type("N"); here(); OK(fabs(lat - 34.7030) < 1e-3);
+  ex("lang ja"); type("/UMEDA"); OK(onScreen("\xE6\xA2\x85\xE7\x94\xB0")); OK(onScreen("\xE5\xA4\xA7\xE9\x98\xAA\xE5\xBA\x9C"));
+  type("`"); EQ(uiMode, UI_MAP); OK(!findPin); OK(finder == nullptr);
+  type("/"); del(); EQ(uiMode, UI_MAP);
+  const int32_t x = wx18; { FakeKeyboard::State k; k.word = {'/'}; k.fn = true; fake::keys.push_back(k); settle(); } OK(wx18 > x); EQ(uiMode, UI_MAP);      // the arrow on that key
+  const std::string said = cmd("find spring"); OK(contains(said, "Springfield")); OK(contains(said, "Illinois, US")); OK(contains(said, "ok find 1 of 4")); EQ(uiMode, UI_MAP);
+  fake::card.put("/places.idx", "TPI1 not really"); type("/"); EQ(uiMode, UI_MAP);
+}
 static void vectorOverzoom() {
   // Beyond z14 the z14 tile is enlarged. 35.68N 139.77E is z14/14552/6451.
   std::map<uint64_t, std::string> t;
@@ -811,7 +836,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(stylesFromTheCard); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(stylesFromTheCard); RUN(findsPlaces); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);

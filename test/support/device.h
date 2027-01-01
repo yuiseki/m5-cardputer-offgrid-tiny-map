@@ -81,7 +81,7 @@ inline void boot(bool sd = true, bool wifi = true) {
 inline void tick(int n = 1) { while (n--) loop(); }
 // Runs loop() until every queued key is handled and the screen has caught up.
 inline void settle() {
-  for (int i = 0; i < 2000 && (!fake::keys.empty() || (dirty && screenSleepAwake(&gScreen))); i++) loop();
+  for (int i = 0; i < 2000 && (!fake::keys.empty() || ((dirty || findPending) && screenSleepAwake(&gScreen))); i++) loop();
   tick(2);
 }
 inline void type(const std::string &s) {

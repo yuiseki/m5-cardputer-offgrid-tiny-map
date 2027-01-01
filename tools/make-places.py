@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Makes /places.idx, the index behind `/` on the Cardputer, from OpenStreetMap.
+
+  osmium tags-filter -R planet.osm.pbf n/place n/railway=station n/natural=peak -o places.osm.pbf
+  osmium cat places.osm.pbf -f opl | tools/make-places.py places.idx \\
+      --importance wikimedia-importance.csv.gz --regions ne_10m_admin_1_states_provinces.shp
+
+--importance  decides which of many places of a name comes first. The file Nominatim uses:
+              https://nominatim.org/data/wikimedia-importance.csv.gz
+--regions     tells them apart ("Springfield, Illinois, US"). Natural Earth, needs geopandas
+--min-score   leaves out what is less important, for a small card (0 to 255)
+
+Names in other scripts can be found by their Latin spelling if `anyascii` is installed.
+The layout of the file is described in src/place_index.h.
+"""
+import argparse, csv, gzip, math, re, struct, sys, unicodedata
+
+BLOCK, KEY = 2048, 24
+KINDS = ["country", "state", "city", "town", "village", "suburb", "quarter", "hamlet", "island", "station", "peak"]
+PLACE = {"country": 0, "state": 1, "region": 1, "province": 1, "city": 2, "town": 3, "village": 4, "suburb": 5, "borough": 5,
+         "quarter": 6, "neighbourhood": 6, "hamlet": 7, "island": 8, "archipelago": 8, "islet": 8}
+#        what a place without an entry in Wikipedia is worth, and what is added to one that has
+BASE = [.80, .55, .42, .32, .22, .24, .17, .10, .18, .26, .15]
+BONUS = [.15, .05, .08, .04, 0, 0, 0, 0, 0, 0, -.05]
+
+try:
+    from anyascii import anyascii
+except ImportError:
+    anyascii = None
+
+KANA = dict(zip(
+    "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉゔ",
+    "a i u e o ka ki ku ke ko sa shi su se so ta chi tsu te to na ni nu ne no ha hi fu he ho ma mi mu me mo ya yu yo ra ri ru re ro wa i e o n "
+    "ga gi gu ge go za ji zu ze zo da ji zu de do ba bi bu be bo pa pi pu pe po a i u e o vu".split()))
+
+
+def romaji(text):
+    """Hepburn, every kana as written: とうきょう -> toukyou. None: not all kana"""
+    s = "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヴ" else c for c in text)
+    out, double = "", False
+    for c in s:
+        if c in " 　・-": continue
+        if c == "っ": double = True; continue
+        if c == "ー": out += out[-1:] if out[-1:] in "aiueo" else ""; continue
+        if c in "ゃゅょ":
+            v = {"ゃ": "a", "ゅ": "u", "ょ": "o"}[c]
+            if not out.endswith("i"): return None
+            out = out[:-1]
+            out += v if out.endswith(("sh", "ch", "j")) else "y" + v
+            continue
+        r = KANA.get(c)
+        if not r: return None
+        if double: r = ("t" if r.startswith("ch") else r[0]) + r; double = False
+        out += r
+    return out or None
+
+
+def short_vowels(r):
+    """As on signs: toukyou -> tokyo, oosaka -> osaka"""
+    return re.sub(r"uu", "u", re.sub(r"o[uo]", "o", r))
+
+
+SPECIAL = str.maketrans({"ß": "ss", "æ": "ae", "Æ": "Ae", "œ": "oe", "Œ": "Oe", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "þ": "th",
+                         "Þ": "Th", "ł": "l", "Ł": "L", "ı": "i", "ħ": "h", "Ħ": "H", "ʻ": "'", "ʼ": "'", "’": "'", "‘": "'", "–": "-", "ə": "a", "Ə": "A"})
+
+
+def fold(s):
+    return "".join(c for c in unicodedata.normalize("NFKD", s.translate(SPECIAL)) if not unicodedata.combining(c))
+
+
+def normalise(s):
+    return re.sub(r"[^a-z0-9]", "", fold(s).lower())[:KEY]
+
+
+def is_ascii(s): return s.isascii()
+def has_kanji(s): return any("\u3400" <= c <= "\u9fff" for c in s)
+
+
+def latin_of(name, country):
+    """A Latin spelling of a name in another script, or None"""
+    f = fold(name)
+    if is_ascii(f): return f
+    r = romaji(name)
+    if r: return short_vowels(r).capitalize()
+    # Kanji are read as Chinese, which is wrong in Japan
+    if anyascii and not (has_kanji(name) and country not in ("CN", "TW", "HK", "MO", "SG")): return anyascii(name).strip() or None
+    return None
+
+
+def names(tags, country):
+    """(what to show in Latin letters, what to show in Japanese, keys to find it by)"""
+    name = tags.get("name", "")
+    shown = None
+    for k in ("name:en", "int_name", "name:ja-Latn", "name:ja_rm", "name:latin"):
+        if tags.get(k) and is_ascii(fold(tags[k])): shown = fold(tags[k]); break
+    kana = romaji(tags.get("name:ja-Hira") or tags.get("name:ja_kana") or tags.get("name:ja-Hrkt") or tags.get("name:ja_hira") or tags.get("name:ja-Kana") or "")
+    if not shown and kana: shown = short_vowels(kana).capitalize()
+    if not shown: shown = latin_of(name, country)
+    if not shown: return None
+    ja = tags.get("name:ja") or (name if country == "JP" else "")
+    if ja == shown: ja = ""
+    keys = {normalise(shown)}
+    if kana: keys |= {normalise(kana), normalise(short_vowels(kana))}
+    for k in ("name", "name:en", "int_name", "alt_name", "alt_name:en", "official_name:en", "short_name"):
+        for part in tags.get(k, "").split(";"):
+            if part and is_ascii(fold(part)): keys.add(normalise(part))
+    t = latin_of(name, country)
+    if t: keys.add(normalise(t))
+    return shown, ja, {k for k in keys if k}
+
+
+def kind_of(tags):
+    k = PLACE.get(tags.get("place"))
+    if k is not None and not (tags["place"] == "islet" and "wikidata" not in tags): return k
+    if tags.get("railway") == "station": return 9
+    if tags.get("natural") == "peak" and "wikidata" in tags: return 10
+    return None
+
+
+def score_of(kind, importance, population):
+    pop = .012 * math.log10(population) if population > 0 else 0
+    s = BASE[kind] + 2 * pop if importance is None else max(importance + BONUS[kind], BASE[kind] * .8) + pop
+    return max(0, min(255, round(s * 230)))
+
+
+def read_opl(lines):
+    """(tags, lat, lon) of every node with a name"""
+    unescape = lambda s: re.sub(r"%([0-9a-fA-F]+)%", lambda m: chr(int(m[1], 16)), s)
+    for line in lines:
+        if line[0] != "n" or "name" not in line: continue
+        t = x = y = None
+        for f in line.rstrip("\n").split(" "):
+            if f[:1] == "T": t = f[1:]
+            elif f[:1] == "x": x = f[1:]
+            elif f[:1] == "y": y = f[1:]
+        if not (t and x and y): continue
+        tags = dict(kv.split("=", 1) for kv in t.split(",") if "=" in kv)
+        if "%" in t: tags = {unescape(k): unescape(v) for k, v in tags.items()}
+        if "name" in tags: yield tags, float(y), float(x)
+
+
+def cut(s, n):
+    b = s.encode()[:n]
+    return b.decode("utf8", "ignore").encode()
+
+
+def text(b): return bytes([len(b)]) + b
+def i24(v): return struct.pack("<i", max(-8388607, min(8388607, round(v * 8388607))))[:3]
+
+
+def write_index(out, entries, regions):
+    """entries: sorted (key, score, kind, region, lat, lon, Latin, Japanese). regions: (Latin, Japanese)"""
+    out.write(b"\0" * 32)
+    blocks = 0
+
+    def pack(level, items):                  # items: (key, score, bytes). Returns the same for the level above
+        nonlocal blocks
+        up, buf, count, first, best = [], [], 0, None, 0
+        size = 2
+        def flush():
+            nonlocal blocks, buf, count, size
+            if count:
+                out.write((bytes([level, count]) + b"".join(buf)).ljust(BLOCK, b"\0"))
+                up.append((first, best, bytes([best]) + struct.pack("<I", blocks) + text(first.encode())))
+                blocks += 1
+            buf, count, size = [], 0, 2
+        for key, score, b in items:
+            if size + len(b) > BLOCK or count == 255: flush()
+            if not count: first, best = key, 0
+            buf.append(b); count += 1; size += len(b); best = max(best, score)
+        flush()
+        return up
+
+    n = 0
+    def leaves():
+        nonlocal n
+        for key, score, kind, region, lat, lon, latin, ja in entries:
+            n += 1
+            yield key, score, bytes([score, kind]) + struct.pack("<H", region) + i24(lat / 90) + i24(lon / 180) + text(key.encode()) + text(cut(latin, 47)) + text(cut(ja, 47))
+    up, level = pack(0, leaves()), 1
+    while len(up) > 1: up = pack(level, up); level += 1
+    at, data = [], b""
+    for latin, ja in regions:
+        at.append(4 * len(regions) + len(data)); data += text(cut(latin, 60)) + text(cut(ja, 60))
+    where = out.tell()
+    out.write(struct.pack("<%dI" % len(at), *at) + data)
+    out.seek(0)
+    out.write(b"TPI1" + struct.pack("<IIIIH", blocks, blocks - 1, n, where, len(regions)))
+    return blocks
+
+
+def regions_of(shp, lats, lons):
+    """(list of (Latin, Japanese), index per place, country per place)"""
+    import geopandas, numpy, shapely
+    g = geopandas.read_file(shp)
+    names_, country = [("", "")], [""]
+    for r in g.itertuples():
+        c = r.iso_a2 if isinstance(r.iso_a2, str) and len(r.iso_a2) == 2 and r.iso_a2 != "-1" else ""
+        en = fold(r.name_en or r.name or "")
+        names_.append((", ".join(x for x in (en, c) if x), r.name_ja or "")); country.append(c)
+    tree = shapely.STRtree(g.geometry.values)
+    out = numpy.zeros(len(lats), dtype="u2")
+    for i in range(0, len(lats), 200000):
+        pts = shapely.points(lons[i:i + 200000], lats[i:i + 200000])
+        # Piers and small islands lie a little outside of the coast lines
+        p, poly = tree.query_nearest(pts, max_distance=.3, all_matches=False)
+        out[i + p] = poly + 1
+    return names_, out, [country[k] for k in out]
+
+
+def main():
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("out"); a.add_argument("--importance"); a.add_argument("--regions"); a.add_argument("--min-score", type=int, default=0)
+    a = a.parse_args()
+    say = lambda *x: print(*x, file=sys.stderr, flush=True)
+    keep = re.compile(r"name|place$|railway$|natural$|wikidata$|population$|int_name")
+    found = []
+    for tags, lat, lon in read_opl(sys.stdin):
+        k = kind_of(tags)
+        if k is not None: found.append((k, {t: v for t, v in tags.items() if keep.search(t) and (t[:5] != "name:" or t[5:7] in ("en", "ja", "la"))}, lat, lon))
+    say(len(found), "places")
+    worth = {}
+    if a.importance:
+        wanted = {f[1].get("wikidata") for f in found}
+        with gzip.open(a.importance, "rt", encoding="utf8", newline="") as f:
+            for line in f:
+                c = line.rstrip("\n").split("\t")
+                if len(c) == 5 and c[4] in wanted: worth[c[4]] = max(worth.get(c[4], 0), float(c[3]))
+        say(len(worth), "of them known to Wikipedia")
+    if a.regions: regions, region, country = regions_of(a.regions, [f[2] for f in found], [f[3] for f in found])
+    else: regions, region, country = [("", "")], [0] * len(found), [""] * len(found)
+    entries, left = [], 0
+    for (kind, tags, lat, lon), r, c in zip(found, region, country):
+        m = re.match(r"\d+", tags.get("population", "").replace(",", ""))
+        s = score_of(kind, worth.get(tags.get("wikidata")), int(m[0]) if m else 0)
+        if s < a.min_score: continue
+        n = names(tags, c)
+        if not n: left += 1; continue
+        for key in n[2]: entries.append((key, s, kind, int(r), lat, lon, n[0], n[1]))
+    del found
+    say(len(entries), "names,", left, "places without a spelling in Latin letters")
+    entries.sort(key=lambda e: (e[0], -e[1]))
+    with open(a.out, "wb") as f: blocks = write_index(f, entries, regions)
+    say(a.out, blocks * BLOCK // 1000000, "MB")
+
+
+if __name__ == "__main__": main()

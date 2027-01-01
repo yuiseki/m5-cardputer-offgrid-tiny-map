@@ -25,6 +25,7 @@
 #include "sdmmc_cmd.h"
 #include "esp_vfs_fat.h"
 #include <math.h>
+#include <new>
 #include <time.h>
 #include <sys/time.h>
 
@@ -42,6 +43,7 @@
 #include "geo.h"            // World-pixel coordinates (has tests)
 #include "nmea.h"           // GPS sentence parsing (has tests)
 #include "style_table.h"      // Map styles from the card (has tests)
+#include "place_index.h"      // Searching place names on the card (has tests)
 #include "place_lang.h"       // Language of place names, clock offset (has tests)
 #include "gps_fake.h"       // `gps fake` arguments (has tests)
 #include "gps_smooth.h"     // GPS coordinate smoothing (has tests)
@@ -128,7 +130,7 @@ static uint8_t gBrightness = 128;
 static void screenOff() { M5.Display.setBrightness(0); }
 static void screenOn()  { M5.Display.setBrightness(gBrightness); }
 // **Screen mode.** Using an enum instead of a row of bools, since bools break down as more modes get added
-enum UiMode : uint8_t { UI_MAP = 0, UI_ABOUT, UI_WIFI_LIST, UI_WIFI_PASS, UI_MAPS };
+enum UiMode : uint8_t { UI_MAP = 0, UI_ABOUT, UI_WIFI_LIST, UI_WIFI_PASS, UI_MAPS, UI_FIND };
 static UiMode uiMode = UI_MAP;
 
 // State for the Wi-Fi setup UI
@@ -1776,6 +1778,147 @@ static void wifiUiDel() {
   }
 }
 
+// ---- Searching for a place: `/` ------------------------------------------------
+// As in vim: type after the slash, Enter goes there, `n` and `N` to the other matches.
+// The names come from /places.idx, made by tools/make-places.py
+static const int FIND_ROWS = 6;
+static const uint32_t FIND_PAUSE_MS = 180;       // a search takes some reads, so not for every key of a fast typist
+struct Finder {                                  // only while the screen is open
+  SdSource src; PlaceIndex index;
+  uint8_t block[PlaceIndex::BLOCK];
+  char where[FIND_ROWS][44];
+};
+static Finder *finder = nullptr;
+static Place findHits[FIND_ROWS];                // kept afterwards, for `n`
+static int findN = 0, findSel = 0;
+static char findBuf[PlaceIndex::KEY + 8] = "";
+static size_t findLen = 0;
+static uint32_t findTypedMs = 0;
+static bool findPending = false;
+static bool findPin = false;                     // the place last gone to is marked
+static double findLat = 0, findLon = 0;
+
+static void findClose() {
+  if (finder) { finder->src.close(); delete finder; finder = nullptr; }
+  findPending = false;
+  uiMode = UI_MAP; dirty = true;
+}
+static bool findStart() {
+  if (finder) return true;
+  finder = new (std::nothrow) Finder;
+  if (finder && sdReady && finder->src.open("/places.idx") && finder->index.open(finder->src)) return true;
+  snprintf(exMsg, sizeof(exMsg), finder ? "find: no /places.idx on the card" : "find: low memory");
+  exMsgAt = millis();
+  findClose();
+  return false;
+}
+static void findOpen() {
+  if (!findStart()) return;
+  findBuf[0] = 0; findLen = 0; findN = findSel = 0;
+  uiMode = UI_FIND; dirty = true;
+}
+static void findRun() {
+  findPending = false;
+  const bool ja = !strcmp(gLang, "ja");
+  findN = finder->index.find(findBuf, findHits, FIND_ROWS, finder->block);
+  findSel = 0;
+  for (int i = 0; i < findN; i++) finder->index.region(findHits[i].region, ja, finder->where[i], sizeof(finder->where[i]));
+  dirty = true;
+}
+// Where the last search led: a pin whose tip is the place
+static void drawFindPin() {
+  int x, y;
+  if (!findPin || !toScreen(findLat, findLon, &x, &y)) return;
+  frame.fillTriangle(x, y, x - 5, y - 9, x + 5, y - 9, TFT_WHITE);
+  frame.fillCircle(x, y - 11, 6, TFT_WHITE);
+  frame.fillTriangle(x, y - 2, x - 4, y - 9, x + 4, y - 9, 0xD81F);
+  frame.fillCircle(x, y - 11, 5, 0xD81F);
+  frame.fillCircle(x, y - 11, 2, TFT_WHITE);
+}
+static const char *findName(const Place &p) { return !strcmp(gLang, "ja") && p.local[0] ? p.local : p.latin; }
+static void findGo(int i) {
+  const Place &p = findHits[i];
+  findSel = i;
+  latLonToWorld(p.lat, p.lon, ZREF, &wx18, &wy18);
+  clampWorld();
+  zoom = PlaceIndex::zoomFor(p.kind);
+  findPin = true; findLat = p.lat; findLon = p.lon;
+  char name[30]; snprintf(name, sizeof(name), "%s", p.latin);      // the bar has no Japanese letters
+  snprintf(exMsg, sizeof(exMsg), "%d/%d %s", i + 1, findN, name);
+  exMsgAt = millis(); dirty = true;
+}
+static void findNext(int by) { if (findN) findGo((findSel + by + findN) % findN); }
+static void findEnter() {
+  if (findPending) findRun();
+  if (!findN) return;
+  findClose();
+  findGo(findSel);
+}
+static void findDel() {
+  if (!findLen) { findPin = false; findClose(); return; }
+  findBuf[--findLen] = 0;
+  findPending = true; findTypedMs = millis(); dirty = true;
+}
+static void findChar(char c) {
+  if (c == '`') { findPin = false; findClose(); return; }
+  if (c == '.') { if (findSel + 1 < findN) { findSel++; dirty = true; } return; }
+  if (c == ';') { if (findSel > 0) { findSel--; dirty = true; } return; }
+  if (c < 0x20 || c >= 0x7f || findLen + 1 >= sizeof(findBuf)) return;
+  findBuf[findLen++] = c; findBuf[findLen] = 0;
+  findPending = true; findTypedMs = millis(); dirty = true;
+}
+static void renderFind() {
+  char line[64];
+  frame.fillSprite(TFT_BLACK);
+  frame.setTextColor(TFT_WHITE, TFT_BLACK);
+  snprintf(line, sizeof(line), "/%s_", findBuf);
+  frame.drawString(line, 3, 3);
+  frame.drawFastHLine(0, 14, VW, 0x39E7);
+  if (!findLen) {
+    frame.drawString("type a place, like umeda or paris", 3, 24);
+    frame.drawString("; and .  choose    Enter  go", 3, 40);
+    frame.drawString("esc  back to the map", 3, 52);
+  } else if (!findN && !findPending) {
+    frame.drawString("nothing found", 3, 24);
+  }
+  const int rowH = (VH - 15) / FIND_ROWS;
+  for (int i = 0; i < findN; i++) {
+    const Place &p = findHits[i];
+    const int y = 15 + i * rowH;
+    const uint16_t bg = i == findSel ? 0x2A6B : TFT_BLACK;
+    frame.fillRect(0, y, VW, rowH, bg);
+    frame.setFont(&fonts::lgfxJapanGothic_16);
+    frame.setTextColor(TFT_WHITE, bg);
+    frame.drawString(findName(p), 3, y + 2);
+    const int used = frame.textWidth(findName(p)) + 10;
+    // What tells it apart, as far as there is room: "station  Osaka, JP"
+    frame.setFont(&fonts::lgfxJapanGothic_12);
+    frame.setTextColor(0xB5B6, bg);
+    snprintf(line, sizeof(line), "%s %s", PlaceIndex::kindName(p.kind), finder ? finder->where[i] : "");
+    while (line[0] && used + frame.textWidth(line) > VW - 3) { line[strlen(line) - 1] = 0; utf8TrimTail(line); }
+    frame.drawString(line, VW - 3 - frame.textWidth(line), y + 5);
+    frame.setFont(nullptr);
+  }
+  frame.setTextColor(TFT_WHITE, TFT_BLACK);
+  frame.pushSprite(0, 0);
+}
+// `find TEXT` on the console: the same search, with what it cost
+static void consoleFind(const char *q) {
+  const bool open = finder != nullptr;
+  const uint32_t h0 = ESP.getFreeHeap();
+  if (!findStart()) { Serial.printf("ok %s\n", exMsg); return; }
+  const uint32_t t0 = millis();
+  const int n = finder->index.find(q, findHits, FIND_ROWS, finder->block);
+  const uint32_t ms = millis() - t0;
+  findN = n; findSel = 0;
+  for (int i = 0; i < n; i++) {
+    char w[44]; finder->index.region(findHits[i].region, false, w, sizeof(w));
+    Serial.printf("  %s | %s | %s %s | %.5f %.5f | %d\n", findHits[i].latin, findHits[i].local, PlaceIndex::kindName(findHits[i].kind), w, findHits[i].lat, findHits[i].lon, findHits[i].score);
+  }
+  Serial.printf("ok find %d of %lu %lums reads=%d heap=%lu->%lu\n", n, (unsigned long)finder->index.names(), (unsigned long)ms, finder->index.reads(), (unsigned long)h0, (unsigned long)ESP.getFreeHeap());
+  if (!open) { const UiMode was = uiMode; findClose(); uiMode = was; }
+}
+
 // The screen shown by `:intro`. Its purpose is to make attribution and licensing traceable
 static void renderAbout() {
   frame.fillSprite(TFT_BLACK);
@@ -1834,6 +1977,7 @@ static void render() {
   if (uiMode == UI_WIFI_LIST) { renderWifiList(); return; }
   if (uiMode == UI_WIFI_PASS) { renderWifiPass(); return; }
   if (uiMode == UI_MAPS)      { renderMaps(); return; }
+  if (uiMode == UI_FIND)      { renderFind(); return; }
   TileStats st = {0, 0, 0, 0};
   if (vectorMode) {
     // **Off-grid vector rendering.** Renders SD's /map.pmtiles (no network needed)
@@ -1856,6 +2000,7 @@ static void render() {
   lastFromSd = st.fromSd; lastFromNet = st.fromNet;
 
   drawGpsMarker();                     // Drawn above tiles, below the info line
+  drawFindPin();
   drawWigleMarker();                   // WiGLE positioning (if any). Different color from GPS
 
   // **When nothing could be drawn, show what to do next instead of a black screen.**
@@ -2305,6 +2450,7 @@ static void handleCommand(const char *cmd) {
   if (!strncmp(cmd, "pmt ", 4)) { consolePmt(cmd); return; }
   if (!strncmp(cmd, "vtrender ", 9)) { consoleVtRender(cmd); return; }
   if (!strncmp(cmd, "wigle", 5)) { consoleWigle(cmd); return; }
+  if (!strncmp(cmd, "find ", 5)) { consoleFind(cmd + 5); return; }
   // **Hit an arbitrary URL through the same path as tile fetching.** Used to confirm the User-Agent
   // is actually being sent, and to diagnose the tile server on-site
   if (!strncmp(cmd, "httpget ", 8)) {
@@ -2495,6 +2641,7 @@ static void handleChar(char c) {
   // While in About, any key returns to the map. **Since traceable attribution is a requirement,**
   // how to close it is made just as clear as how to open it
   if (uiMode == UI_ABOUT) { uiMode = UI_MAP; dirty = true; return; }
+  if (uiMode == UI_FIND) { findChar(c); return; }
   if (uiMode != UI_MAP) { handleWifiChar(c); return; }   // Also covers UI_MAPS
 
   // While entering a command line, just buffer characters
@@ -2535,7 +2682,10 @@ static void handleChar(char c) {
     case 'k': case ';': wy18 -= stepRef(PAN_STEP); dirty = true; break;
     case 'j': case '.': wy18 += stepRef(PAN_STEP); dirty = true; break;
     case 'h': case ',': wx18 -= stepRef(PAN_STEP); dirty = true; break;
-    case 'l': case '/': wx18 += stepRef(PAN_STEP); dirty = true; break;
+    case '/': findOpen(); break;        // vim: search. Right is `l`, or the arrow on this key with fn
+    case 'n': findNext(1); break;
+    case 'N': findNext(-1); break;
+    case 'l': wx18 += stepRef(PAN_STEP); dirty = true; break;
     // Zoom **never touches the coordinates.** Since the center is kept at z18, it stays on the same point
     // through zoom in/out (previously wx *= 2 let rounding error compound with every step)
     case '=': case '+': if (zoom < ZMAX) { zoom++; dirty = true; } break;
@@ -2727,16 +2877,23 @@ void loop() {
   if (keyDown && screenAct == SCREEN_NONE) {
     lastInputMs = millis();
     auto st = M5Cardputer.Keyboard.keysState();
-    for (auto c : st.word) handleChar(c);
+    for (auto c : st.word) {
+      // With fn these four are the arrows printed on them
+      if (st.fn && uiMode == UI_MAP && !cmdMode) c = c == ';' ? 'k' : c == '.' ? 'j' : c == ',' ? 'h' : c == '/' ? 'l' : c;
+      handleChar(c);
+    }
     if (st.del) {                       // del erases one character. Exits if already empty
       if (cmdMode) {
         cmdBackspace();
+      } else if (uiMode == UI_FIND) {
+        findDel();
       } else if (uiMode != UI_MAP) {
         wifiUiDel();
       }
     }
     if (st.enter) {
       if (cmdMode) { cmdMode = false; runEx(exBuf); }
+      else if (uiMode == UI_FIND) { findEnter(); }
       else if (uiMode != UI_MAP) { wifiUiEnter(); }
       else sendScreenshot();
     }
@@ -2746,6 +2903,8 @@ void loop() {
       else lastInputMs -= 250;   // cached hit: render immediately on this loop pass!
     }
   }
+
+  if (findPending && uiMode == UI_FIND && millis() - findTypedMs >= FIND_PAUSE_MS) findRun();
 
   // Nothing is drawn while the backlight is off: a vector render costs one to
   // two seconds and would be spent on a panel nobody can see. `dirty` stays
@@ -2758,7 +2917,7 @@ void loop() {
   if (dirty && screenSleepAwake(&gScreen)) {
     // **Vector rendering is debounced by 250ms only when uncached tiles need baking.**
     // When every visible tile is already cached, lastInputMs was rewound above so panning draws at once.
-    const bool defer = vectorMode && (millis() - lastInputMs < 250);
+    const bool defer = vectorMode && uiMode == UI_MAP && (millis() - lastInputMs < 250);
     if (!defer) {
       clampWorld();
       const bool wasVector = vectorMode;

@@ -12,7 +12,7 @@ constexpr uint16_t TFT_BLACK = 0x0000, TFT_WHITE = 0xFFFF, TFT_RED = 0xF800, TFT
                    TFT_YELLOW = 0xFFE0;
 enum class textdatum_t { top_left, middle_center };
 struct FakeFont { int px; };
-namespace fonts { inline const FakeFont lgfxJapanGothic_16{16}; }
+namespace fonts { inline const FakeFont lgfxJapanGothic_16{16}, lgfxJapanGothic_12{12}; }
 
 namespace lgfx { namespace v1 {
 enum class bus_type_t { bus_unknown, bus_spi };
@@ -89,6 +89,13 @@ class M5Canvas {
     drawFastHLine(x, y, w, c); drawFastHLine(x, y + h - 1, w, c);
   }
   void drawCircle(int x, int y, int r, uint16_t c) { px(x - r, y, c); px(x + r, y, c); px(x, y - r, c); px(x, y + r, c); }
+  void fillTriangle(int ax, int ay, int bx, int by, int cx, int cy, uint32_t col) {
+    const auto side = [](int ox, int oy, int px, int py, int x, int y) { return (px - ox) * (y - oy) - (py - oy) * (x - ox); };
+    for (int y = std::min({ay, by, cy}); y <= std::max({ay, by, cy}); y++) for (int x = std::min({ax, bx, cx}); x <= std::max({ax, bx, cx}); x++) {
+      const int a = side(ax, ay, bx, by, x, y), b = side(bx, by, cx, cy, x, y), c = side(cx, cy, ax, ay, x, y);
+      if ((a >= 0 && b >= 0 && c >= 0) || (a <= 0 && b <= 0 && c <= 0)) fillRect(x, y, 1, 1, col);
+    }
+  }
   void fillCircle(int x, int y, int r, uint16_t c) {
     for (int j = -r; j <= r; j++) for (int i = -r; i <= r; i++) if (i * i + j * j <= r * r) px(x + i, y + j, c);
   }
