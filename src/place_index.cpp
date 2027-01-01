@@ -20,12 +20,12 @@ size_t PlaceIndex::normalise(const char *s, char *key) {
 }
 
 const char *PlaceIndex::kindName(uint8_t k) {
-  static const char *const NAMES[KINDS] = {"country", "state", "city", "town", "village", "suburb", "quarter", "hamlet", "island", "station", "peak", ""};
+  static const char *const NAMES[KINDS] = {"country", "state", "city", "town", "village", "suburb", "quarter", "hamlet", "island", "station", "peak", "airport", ""};
   return k < KINDS ? NAMES[k] : "";
 }
 int PlaceIndex::zoomFor(uint8_t k) {
-  static const uint8_t ZOOMS[KINDS] = {5, 7, 11, 12, 13, 14, 15, 15, 10, 15, 13, 13};
-  return k < KINDS ? ZOOMS[k] : 13;
+  static const uint8_t ZOOMS[KINDS] = {5, 7, 11, 12, 13, 14, 15, 15, 10, 15, 13, 13, 14};
+  return k < KINDS ? ZOOMS[k] : 14;
 }
 
 bool PlaceIndex::open(ByteSource &src) {

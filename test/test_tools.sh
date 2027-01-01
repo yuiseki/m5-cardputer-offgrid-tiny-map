@@ -84,5 +84,34 @@ run fail "header rewritten to QIO" python3 tools/check-header.py "$T/boot.bin" "
 run fail "not an ESP image" python3 tools/check-header.py "$T/noimg.bin" "$T/noimg.bin"
 run fail "usage" python3 tools/check-header.py
 
+# ---- make-places.py: what it writes is read back with the code of the firmware ----
+cat > "$T/places.opl" <<'OPL'
+n1 v1 x135.5023 y34.6937 Tplace=city,name=大阪市,name:en=Osaka,name:ja-Hira=おおさかし,wikidata=Q35765,population=2750000
+n2 v1 x135.4980 y34.7030 Trailway=station,name=梅田,name:ja-Hira=うめだ
+n3 v1 x20.2630 y63.8258 Tplace=city,name=Umeå,wikidata=Q25579,population=91000
+n4 v1 x11.5754 y48.1371 Tplace=city,name=München,name:en=Munich,name:ja=ミュンヘン,population=1500000
+n5 v1 x-89.6440 y39.7990 Tplace=city,name=Springfield,population=114000
+n6 v1 x141.3 y43.0 Tplace=quarter,name=北16条西,name:ja-Hira=きた１６じょうにし
+n7 v1 x1 y2 Tplace=town,name=No%20%Man%2c%%20%Land
+n8 v1 x1 y2 Tnatural=peak,name=Unknown%20%Hill
+n9 v1 x1 y2 Tplace=town
+n10 v1 x139.7 y35.6 Tplace=suburb,name=ガッツポーズ
+OPL
+printf 'en\ta\tUmea\t0.55\tQ25579\nen\tr\tUmea_city\t0.10\tQ25579\nen\ta\tOsaka\t0.73\tQ35765\n' | gzip > "$T/importance.gz"
+run 0 "places: builds the reader" g++ -std=c++17 -o "$T/ask" test/support/ask_places.cpp src/place_index.cpp
+run 0 "places: makes an index" sh -c 'tools/make-places.py "$1/places.idx" --importance "$1/importance.gz" < "$1/places.opl"' sh "$T"; said "2 of them known to Wikipedia"
+asks() { "$T/ask" "$T/places.idx" "$1" > "$T/out" 2>&1; }
+asks ume;         said "Umea||city"; said "Umeda|"; ok "by importance" '[ "$(sed -n 2p "$T/out" | cut -c3-6)" = Umea ]'
+asks oosaka;      said "Osaka|大阪市|city"                      # typed as the kana are written
+asks osakashi;    said "Osaka|大阪市|city"
+asks munchen;     said "Munich|ミュンヘン|city"
+asks kita16;      said "北16条西|quarter"                       # digits inside a reading
+asks "no man";    said "No Man, Land||town"                     # escapes of the OPL format
+asks gattsupoozu; said "ガッツポーズ|suburb"
+asks unknownhill; ok "a hill nobody wrote about is left out" '[ "$(wc -l < "$T/out")" = 1 ]'
+asks umeda;       ok "the position survives" 'grep -q "|34.7030|135.4980|" "$T/out"'
+run 0 "places: a smaller one" sh -c 'tools/make-places.py "$1/places.idx" --min-score 100 < "$1/places.opl"' sh "$T"
+asks umeda;       ok "without the small places" '[ "$(wc -l < "$T/out")" = 1 ]'
+
 if [ "$fails" = 0 ]; then echo "PASS  $checks checks, 0 failures"; else echo "FAIL  $checks checks, $fails failures"; fi
 [ "$fails" = 0 ]

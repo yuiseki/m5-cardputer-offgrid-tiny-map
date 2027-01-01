@@ -31,7 +31,7 @@ struct Place {
 class PlaceIndex {
  public:
   static const int BLOCK = 2048, KEY = 24;
-  enum Kind : uint8_t { Country, State, City, Town, Village, Suburb, Quarter, Hamlet, Island, Station, Peak, Other, KINDS };
+  enum Kind : uint8_t { Country, State, City, Town, Village, Suburb, Quarter, Hamlet, Island, Station, Peak, Airport, Other, KINDS };
 
   bool open(ByteSource &src);                // false: not an index
   uint32_t names() const { return names_; }
