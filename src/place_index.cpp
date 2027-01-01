@@ -19,9 +19,10 @@ size_t PlaceIndex::normalise(const char *s, char *key) {
   return n;
 }
 
-const char *PlaceIndex::kindName(uint8_t k) {
+const char *PlaceIndex::kindName(uint8_t k, bool ja) {
   static const char *const NAMES[KINDS] = {"country", "state", "city", "town", "village", "suburb", "quarter", "hamlet", "island", "station", "peak", "airport", ""};
-  return k < KINDS ? NAMES[k] : "";
+  static const char *const JA[KINDS] = {"国", "州・県", "都市", "町", "村", "地区", "町名", "集落", "島", "駅", "山", "空港", ""};
+  return k < KINDS ? (ja ? JA : NAMES)[k] : "";
 }
 int PlaceIndex::zoomFor(uint8_t k) {
   static const uint8_t ZOOMS[KINDS] = {5, 7, 11, 12, 13, 14, 15, 15, 10, 15, 13, 13, 14};

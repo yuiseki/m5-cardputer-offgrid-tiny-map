@@ -96,7 +96,7 @@ static const size_t RAM_TILE_LIMIT = 128 * 1024;
 // Given a 240x135 screen with two status bars already, **splash + an About screen (`:intro`)** was chosen.
 // That satisfies the requirement with zero ongoing screen real estate.
 // **The version string lives here only.** It also appears in the UA, so maintaining it in two places would always drift
-#define APP_VER_STR "0.3.0"
+#define APP_VER_STR "0.4.0"
 static const char *APP_NAME  = "Cardputer Maps";
 // **User-Agent for tile requests.** OSM's own Tile Usage Policy
 // requires "send a User-Agent that clearly identifies your application," and
@@ -1894,7 +1894,9 @@ static void renderFind() {
     // What tells it apart, as far as there is room: "station  Osaka, JP"
     frame.setFont(&fonts::lgfxJapanGothic_12);
     frame.setTextColor(0xB5B6, bg);
-    snprintf(line, sizeof(line), "%s %s", PlaceIndex::kindName(p.kind), finder ? finder->where[i] : "");
+    const char *where = finder ? finder->where[i] : "";
+    snprintf(line, sizeof(line), "%s %s", PlaceIndex::kindName(p.kind, !strcmp(gLang, "ja")), where);
+    if (used + frame.textWidth(line) > VW - 3) snprintf(line, sizeof(line), "%s", where);
     while (line[0] && used + frame.textWidth(line) > VW - 3) { line[strlen(line) - 1] = 0; utf8TrimTail(line); }
     frame.drawString(line, VW - 3 - frame.textWidth(line), y + 5);
     frame.setFont(nullptr);
@@ -1929,7 +1931,8 @@ static void renderAbout() {
   frame.drawString("Map data:", 4, y);         y += 11;
   frame.drawString(OSM_CREDIT, 4, y);          y += 11;
   frame.drawString("ODbL 1.0", 4, y);          y += 11;
-  frame.drawString(OSM_URL, 4, y);             y += 16;
+  frame.drawString(OSM_URL, 4, y);             y += 11;
+  frame.drawString("Names: Wikidata, ABR Japan (CC BY)", 4, y);  y += 15;
   frame.drawString("App: Apache-2.0", 4, y);   y += 11;
   frame.drawString("Tiles fetched at runtime", 4, y);  y += 16;
   frame.drawString("any key to return", 4, y);
@@ -2522,6 +2525,7 @@ static void handleCommand(const char *cmd) {
   }
   if (!strcmp(cmd, "enter")) {
     if (cmdMode) { cmdMode = false; runEx(exBuf); }
+    else if (uiMode == UI_FIND) findEnter();
     else if (uiMode != UI_MAP) wifiUiEnter();
     else sendScreenshot();
     Serial.println("ok enter");
@@ -2529,6 +2533,7 @@ static void handleCommand(const char *cmd) {
   }
   if (!strcmp(cmd, "bs")) {
     if (cmdMode) cmdBackspace();
+    else if (uiMode == UI_FIND) findDel();
     else if (uiMode != UI_MAP) wifiUiDel();
     Serial.println("ok bs");
     return;
@@ -2606,7 +2611,7 @@ static void serialPoll() {
 }
 
 // ---- Input ----------------------------------------------------------------
-// The Cardputer has no arrow keys. **hjkl is primary,** with ; . , / also
+// The Cardputer has no arrow keys. **hjkl is primary,** with ; . , (and / with fn) also
 // accepted as a nod to the original device's convention. = / - zoom, Enter takes a screenshot.
 // **wasd is not accepted** (the physical layout isn't a cross shape, and these keys already mean something in vim)
 
@@ -2673,7 +2678,7 @@ static void handleChar(char c) {
   if (c == 'z' || c == 'g') { pendingPrefix = c; pendingSince = millis(); return; }
 
   switch (c) {
-    // hjkl (vim) is primary. ; . , / are kept as a nod to the original device's convention.
+    // hjkl (vim) is primary. ; . , are kept as a nod to the original device's convention.
     // **wasd was removed.** Two reasons.
     //   1. **It's not a physical cross shape.** The Cardputer's key matrix has
     //      row 2 as `tab q w e ...` and row 3 as `fn Aa a s d ...`, and row 3 starts

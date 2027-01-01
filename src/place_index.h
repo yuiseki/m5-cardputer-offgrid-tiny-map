@@ -42,7 +42,7 @@ class PlaceIndex {
 
   // What is compared: lower case letters and digits only, at most KEY of them
   static size_t normalise(const char *typed, char *key);
-  static const char *kindName(uint8_t kind);
+  static const char *kindName(uint8_t kind, bool ja = false);
   static int zoomFor(uint8_t kind);          // at which a place of that kind fits the screen
 
  private:

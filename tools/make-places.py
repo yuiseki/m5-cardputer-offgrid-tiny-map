@@ -233,22 +233,53 @@ def tags_of(g):
     return t
 
 
+DIGITS = {c: i for i, c in enumerate("〇一二三四五六七八九")}
+
+
+def number(s):
+    """十二 -> 12, １２ -> 12"""
+    if s.isdecimal(): return int(s)
+    tens, _, ones = s.rpartition("十") if "十" in s else ("", "", s)
+    return 10 * (DIGITS.get(tens, 1) if "十" in s else 0) + DIGITS.get(ones, 0)
+
+
+def town_name(s):
+    """(the town area, number of its block): 大字梅田 -> 梅田, 0. 本町二丁目 -> 本町, 2"""
+    s = re.sub("^(大字|字)", "", s)
+    m = re.fullmatch("(.+?)([〇一二三四五六七八九十]+|[0-9０-９]+)丁目", s)
+    return (m[1], number(m[2])) if m else (s, 0)
+
+
+class Towns:
+    """Town areas by name, for the places that say neither how they are read nor which city they are in"""
+    def __init__(self, towns):
+        self.by = {}
+        for name, kana, lat, lon, city in towns: self.by.setdefault(town_name(name)[0], []).append((lat, lon, kana, city))
+
+    def find(self, name, lat, lon):
+        best = min(self.by.get(name, ()), key=lambda t: abs(t[0] - lat) + abs(t[1] - lon), default=None)
+        return best if best and abs(best[0] - lat) < .02 and abs(best[1] - lon) < .025 else None
+
+
 def read_abr(folder):
     """(towns, municipalities). Town: (name, kana, lat, lon, index of its municipality). Municipality: (Latin, Japanese)"""
     import duckdb
     c = duckdb.connect(); c.execute("set threads=2; set memory_limit='2GB'")
     f = lambda n: f"'{folder}/mt_{n}_all.parquet'"
     cities, at = [], {}
-    def latin(kana, tail):
-        kana = kana or ""
-        return short_vowels(romaji(kana[:-len(tail)] if kana.endswith(tail) else kana) or "").capitalize()
-    for code, pk, p, ck, ct, wk, w in c.execute(f"select lg_code, pref_kana, pref, city_kana, city, ward_kana, ward from {f('city')}").fetchall():
+    # As on signs, but without the -shi, -ken and so on: "Kita-ku, Osaka, Osaka, JP"
+    latin = lambda roma: re.sub("-(shi|ken|fu|to)$", "", fold(roma or "").strip()).capitalize()
+    for code, pr, p, cr, ct, wr, w in c.execute(f"select lg_code, pref_roma, pref, city_roma, city, ward_roma, ward from {f('city')}").fetchall():
         at[code] = len(cities)
-        cities.append((", ".join(x for x in (short_vowels(romaji(wk or "") or "").capitalize(), short_vowels(romaji(ck or "") or "").capitalize(), latin(pk, {"県": "ケン", "府": "フ", "都": "ト"}.get(p[-1], " ")), "JP") if x), (p or "") + (ct or "") + (w or "")))
+        cities.append((", ".join(x for x in (latin(wr), latin(cr), latin(pr), "JP") if x), (p or "") + (ct or "") + (w or "")))
     q = f"""select t.lg_code, oaza_cho, any_value(oaza_cho_kana), coalesce(avg(try_cast(rep_lat as double)) filter (coalesce(koaza, '') = ''), avg(try_cast(rep_lat as double))),
             coalesce(avg(try_cast(rep_lon as double)) filter (coalesce(koaza, '') = ''), avg(try_cast(rep_lon as double)))
             from {f('town')} t join {f('town_pos')} p on t.lg_code = p.lg_code and t.machiaza_id = p.machiaza_id where coalesce(oaza_cho, '') <> '' and coalesce(t.ablt_date, '') = '' group by all"""
-    return [(n, k, lat, lon, at[code]) for code, n, k, lat, lon in c.execute(q).fetchall() if lat and lon and code in at], cities
+    def plain(name, kana):                  # 大字梅田, オオアザウメダ -> 梅田, ウメダ
+        for prefix, read in (("大字", "オオアザ"), ("字", "アザ")):
+            if name.startswith(prefix) and len(name) > len(prefix): return name[len(prefix):], kana.removeprefix(read)
+        return name, kana
+    return [(*plain(n, k or ""), lat, lon, at[code]) for code, n, k, lat, lon in c.execute(q).fetchall() if lat and lon and code in at], cities
 
 
 def regions_of(shp, lats, lons):
@@ -304,24 +335,41 @@ def main():
     if a.regions: regions, region, country = regions_of(a.regions, [f[2] for f in found], [f[3] for f in found])
     else: regions, region, country = [("", "")], [0] * len(found), [""] * len(found)
     entries, left = [], {}
+    towns, cities = read_abr(a.abr) if a.abr else ([], [])
+    lookup, base = Towns(towns), len(regions)
+    regions = regions + cities
+    best_city = {}                          # score of the municipality with this name in Japan
     for (kind, tags, lat, lon), r, c in zip(found, region, country):
         m = re.match(r"\d+", tags.get("population", "").replace(",", ""))
         s = score_of(kind, worth.get(tags.get("wikidata")), int(m[0]) if m else 0)
         if s < a.min_score: continue
         if tags.get("wikidata") in extra:    # names the other source has
             for k, v in tags_of(extra[tags["wikidata"]]).items(): tags.setdefault(k, v)
+        if c == "JP" and 4 <= kind <= 7:
+            town, block = town_name(tags["name"])
+            t = lookup.find(town, lat, lon)
+            if t:
+                r = base + t[3]
+                if t[2] and not any(k in tags for k in ("name:en", "name:ja-Hira", "name:ja_kana", "name:ja-Latn", "name:ja_rm")):
+                    tags["name:ja-Hira"] = t[2]
+                    if block:
+                        tags["name:en"] = "%s %d-chome" % (short_vowels(romaji(t[2]) or "").capitalize(), block)
+                        tags["name:ja-Hira"] += "%dちょうめ" % block
         n = names(tags, c)
+        if c == "JP" and 2 <= kind <= 4: best_city[tags["name"]] = max(s, best_city.get(tags["name"], 0))
         if not n: left[c, KINDS[kind]] = left.get((c, KINDS[kind]), 0) + 1; continue
         for key in n[2]: entries.append((key, s, kind, int(r), lat, lon, n[0], n[1]))
     say(sum(left.values()), "places without a spelling in Latin letters, most of them:", sorted(left.items(), key=lambda x: -x[1])[:8])
-    if a.abr and a.min_score <= round(BASE[6] * 230):
-        towns, cities = read_abr(a.abr)
-        base = len(regions); regions = regions + cities
+    if a.abr:
         unread = 0
         for name, kana, lat, lon, city in towns:
-            n = names({"name": name, "name:ja-Hira": kana or ""}, "JP")
+            # Among many of a name, the one in the larger city first
+            m = re.match("(?:東京都|北海道|(?:京都|大阪)府|.{2,3}県)(?:.+?郡)?(.+?市|.+)", cities[city][1])
+            s = round(BASE[6] * 230) + best_city.get(m[1] if m else "", 0) // 12
+            if s < a.min_score: continue
+            n = names({"name": name, "name:ja-Hira": kana}, "JP")
             if not n: unread += 1; continue
-            for key in n[2]: entries.append((key, round(BASE[6] * 230), 6, base + city, lat, lon, n[0], name))
+            for key in n[2]: entries.append((key, s, 6, base + city, lat, lon, n[0], name))
         say(len(towns), "town areas of Japan,", unread, "of them without a reading")
     del found
     say(len(entries), "names")

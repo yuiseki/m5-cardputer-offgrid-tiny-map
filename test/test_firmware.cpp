@@ -650,11 +650,12 @@ static void findsPlaces() {
   EQ(uiMode, UI_MAP); EQ(zoom, 11); here(); OK(fabs(lat - 63.8258) < 1e-3 && fabs(lon - 20.2630) < 1e-3); OK(onScreen("2/3 Umea")); OK(finder == nullptr);
   EQ(frame.at(120, mapTop() + mapH() / 2 - 11), TFT_WHITE);                // the pin
   type("n"); EQ(zoom, 15); here(); OK(fabs(lat - 34.7030) < 1e-3); type("n"); here(); OK(fabs(lat - 10) < 1e-3); type("N"); here(); OK(fabs(lat - 34.7030) < 1e-3);
-  ex("lang ja"); type("/UMEDA"); OK(onScreen("\xE6\xA2\x85\xE7\x94\xB0")); OK(onScreen("\xE5\xA4\xA7\xE9\x98\xAA\xE5\xBA\x9C"));
+  ex("lang ja"); type("/UMEDA"); OK(onScreen("\xE6\xA2\x85\xE7\x94\xB0")); OK(onScreen("駅 大阪府"));
   type("`"); EQ(uiMode, UI_MAP); OK(!findPin); OK(finder == nullptr);
   type("/"); del(); EQ(uiMode, UI_MAP);
   const int32_t x = wx18; { FakeKeyboard::State k; k.word = {'/'}; k.fn = true; fake::keys.push_back(k); settle(); } OK(wx18 > x); EQ(uiMode, UI_MAP);      // the arrow on that key
   const std::string said = cmd("find spring"); OK(contains(said, "Springfield")); OK(contains(said, "Illinois, US")); OK(contains(said, "ok find 1 of 4")); EQ(uiMode, UI_MAP);
+  cmd("key /umedax"); cmd("bs"); settle(); EQS(findBuf, "umeda"); cmd("enter"); EQ(uiMode, UI_MAP); EQ(zoom, 15);      // the same from a host
   fake::card.put("/places.idx", "TPI1 not really"); type("/"); EQ(uiMode, UI_MAP);
 }
 static void vectorOverzoom() {
