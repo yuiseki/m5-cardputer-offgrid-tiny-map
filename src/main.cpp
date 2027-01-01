@@ -2402,6 +2402,68 @@ static void consoleWigle(const char *cmd) {
                 (int)wigleHasKey(), nm.c_str(), tk.length());
 }
 
+// Hundreds of megabytes take a while, and Wi-Fi does not always last that long. So a broken
+// connection is continued where it stopped, and the file only gets its name when it is whole.
+static void download(const char *url, char *path) {
+  static const char *const PART = "/dl.part";
+  static const size_t BUF = 2048;
+  uint8_t *buf = (uint8_t *)malloc(BUF);
+  if (!buf) { Serial.println("ok dl: low memory"); return; }
+  uint32_t have = 0, most = 0;
+  int stuck = 0, breaks = 0;
+  char why[40] = "";
+  bool whole = false;
+  while (!whole && !why[0]) {
+    WiFiClient c; HTTPClient h;
+    if (!h.begin(c, url)) { snprintf(why, sizeof(why), "begin failed"); break; }
+    h.setUserAgent(TILE_UA); h.setTimeout(15000);
+    if (have) { char r[24]; snprintf(r, sizeof(r), "bytes=%lu-", (unsigned long)have); h.addHeader("Range", r); }
+    const int code = h.GET();
+    if (code == HTTP_CODE_OK || (have && code == HTTP_CODE_PARTIAL_CONTENT)) {
+      if (code == HTTP_CODE_OK) have = 0;        // from the start, whatever was asked
+      const int size = h.getSize();
+      const uint32_t end = size < 0 ? 0 : have + (uint32_t)size;
+      File f = SD.open(PART, have ? FILE_APPEND : FILE_WRITE);
+      if (!f) snprintf(why, sizeof(why), "cannot write to the card");
+      WiFiClient *in = h.getStreamPtr();
+      uint32_t heard = millis();
+      while (!why[0] && !(end && have >= end)) {
+        const int ready = in->available();
+        if (ready <= 0) {
+          if (!h.connected() || millis() - heard > 15000) break;
+          delay(1); continue;
+        }
+        size_t n = (size_t)ready < BUF ? (size_t)ready : BUF;
+        if (end && n > end - have) n = end - have;
+        const int got = in->read(buf, n);
+        if (got <= 0) { delay(1); continue; }
+        heard = millis();
+        if (f.write(buf, got) != (size_t)got) { snprintf(why, sizeof(why), "card write failed at %lu", (unsigned long)have); break; }
+        have += got;
+      }
+      if (f) f.close();
+      whole = !why[0] && (end ? have == end : size < 0);
+    } else if (code > 0) {
+      snprintf(why, sizeof(why), "code=%d", code);
+    }
+    h.end();
+    if (whole || why[0]) break;
+    breaks++;
+    stuck = have > most ? 0 : stuck + 1;
+    if (have > most) most = have;
+    if (stuck >= 5) snprintf(why, sizeof(why), "connection lost at %lu", (unsigned long)have);
+    else delay(1000);
+  }
+  free(buf);
+  if (whole) {
+    if (char *cut = strrchr(path, '/')) if (cut != path) { *cut = 0; SD.mkdir(path); *cut = '/'; }    // e.g. /styles
+    SD.remove(path);
+    if (!SD.rename(PART, path)) { whole = false; snprintf(why, sizeof(why), "cannot rename"); }
+  }
+  if (whole) Serial.printf("ok dl %s %lu B breaks=%d\n", path, (unsigned long)have, breaks);
+  else { SD.remove(PART); Serial.printf("ok dl: %s\n", why); }
+}
+
 static void handleCommand(const char *cmd) {
   // **Feed in keys.** Since the keyboard can only be pressed by hand, serial input is routed
   // through the same path. Combined with screenshots,
@@ -2416,18 +2478,8 @@ static void handleCommand(const char *cmd) {
     if (!sdReady) { Serial.println("ok dl: needs SD"); return; }
     char url[128], path[40];
     if (sscanf(cmd + 3, "%127s %39s", url, path) != 2) { Serial.println("ok dl: url path"); return; }
-    WiFiClient c2; HTTPClient h2;
-    if (!h2.begin(c2, url)) { Serial.println("ok dl: begin failed"); return; }
-    h2.setUserAgent(TILE_UA); h2.setTimeout(30000);
-    const int code = h2.GET();
-    if (code != HTTP_CODE_OK) { Serial.printf("ok dl code=%d\n", code); h2.end(); return; }
-    if (char *cut = strrchr(path, '/')) if (cut != path) { *cut = 0; SD.mkdir(path); *cut = '/'; }    // e.g. /styles
-    File wf = SD.open(path, FILE_WRITE);
-    const int wrote = wf ? h2.writeToStream(&wf) : -1;
-    if (wf) wf.close();
-    h2.end();
+    download(url, path);
     gVectorMaxZoom = -1;                         // it may have been the map
-    Serial.printf("ok dl %s %d B\n", path, wrote);
     return;
   }
   if (!strncmp(cmd, "vtfetch ", 8)) { consoleVtFetch(cmd); return; }

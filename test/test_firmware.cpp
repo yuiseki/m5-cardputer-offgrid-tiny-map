@@ -634,6 +634,21 @@ static void stylesFromTheCard() {
   fake::card.nodes.erase("/styles/cut.tms"); styleLoad(); EQS(gStyle, "");      // gone: the built-in colours
 }
 // `/` finds places by name, without any network
+// `dl` goes on after a broken connection, and leaves the old file alone until the new one is whole
+static void downloads() {
+  boot(true, false);
+  std::string body; for (int i = 0; i < 20000; i++) body += (char)(i * 7 >> 3);
+  fake::web = [&](const std::string &) { return fake::Reply{200, body}; };
+  fake::card.put("/places.idx", "old");
+  OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "ok dl /places.idx 20000 B")); OK(fake::card.get("/places.idx") == body);
+  fake::requests.clear(); fake::cutAfter = 7000;
+  OK(contains(cmd("dl http://192.0.2.1/p /a.idx"), "20000 B")); OK(fake::card.get("/a.idx") == body); EQ(fake::requests.size(), 3u); EQ(fake::requests[2].from, 14000u);
+  fake::ranges = false;                                                     // starts over, and never gets there
+  fake::card.put("/places.idx", "old"); OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "ok dl: ")); EQS(fake::card.get("/places.idx"), "old"); OK(!fake::card.has("/dl.part"));
+  fake::cutAfter = 0; fake::ranges = true;
+  fake::web = [&](const std::string &) { return fake::Reply{404, "no"}; };
+  OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "404")); EQS(fake::card.get("/places.idx"), "old");
+}
 static void findsPlaces() {
   fake::card.put("/map.pmtiles", world(3, worldTile()));
   boot(true, false); zoom = 2; cmd("center 0 0");
@@ -837,7 +852,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(stylesFromTheCard); RUN(findsPlaces); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(stylesFromTheCard); RUN(findsPlaces); RUN(downloads); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);
