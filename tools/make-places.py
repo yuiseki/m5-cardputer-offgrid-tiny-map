@@ -355,6 +355,7 @@ def main():
                     if block:
                         tags["name:en"] = "%s %d-chome" % (short_vowels(romaji(t[2]) or "").capitalize(), block)
                         tags["name:ja-Hira"] += "%dちょうめ" % block
+        if kind == 0: r = 0                 # a country is in no region
         n = names(tags, c)
         if c == "JP" and 2 <= kind <= 4: best_city[tags["name"]] = max(s, best_city.get(tags["name"], 0))
         if not n: left[c, KINDS[kind]] = left.get((c, KINDS[kind]), 0) + 1; continue
