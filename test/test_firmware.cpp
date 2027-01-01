@@ -646,6 +646,9 @@ static void downloads() {
   fake::ranges = false;                                                     // starts over, and never gets there
   fake::card.put("/places.idx", "old"); OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "ok dl: ")); EQS(fake::card.get("/places.idx"), "old"); OK(!fake::card.has("/dl.part"));
   fake::cutAfter = 0; fake::ranges = true;
+  const std::string big(2500000, 'x');                                      // a long one says how far it is
+  fake::web = [&](const std::string &) { return fake::Reply{200, big}; };
+  const std::string said = cmd("dl http://192.0.2.1/p /big"); OK(contains(said, "  dl 1 of 2 MB")); OK(contains(said, "  dl 2 of 2 MB")); OK(contains(said, "ok dl /big 2500000 B"));
   fake::web = [&](const std::string &) { return fake::Reply{404, "no"}; };
   OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "404")); EQS(fake::card.get("/places.idx"), "old");
 }

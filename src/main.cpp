@@ -2440,6 +2440,8 @@ static void download(const char *url, char *path) {
         heard = millis();
         if (f.write(buf, got) != (size_t)got) { snprintf(why, sizeof(why), "card write failed at %lu", (unsigned long)have); break; }
         have += got;
+        if (have / 1000000 != (have - got) / 1000000)          // minutes of silence look like a hang
+          Serial.printf("  dl %lu of %lu MB\n", (unsigned long)(have / 1000000), (unsigned long)(end / 1000000));
       }
       if (f) f.close();
       whole = !why[0] && (end ? have == end : size < 0);
