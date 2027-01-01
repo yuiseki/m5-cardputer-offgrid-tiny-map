@@ -17,6 +17,7 @@ enum class ExCmd {
   VtClear,
   Lang,      // takes arguments
   Tz,        // takes arguments
+  Style,     // takes arguments
   Unknown,
 };
 

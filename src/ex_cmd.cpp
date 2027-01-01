@@ -21,5 +21,6 @@ ExCmd parseExCmd(const char *raw, const char **trimmedOut) {
   if (!strcmp(s, "gps") || !strncmp(s, "gps ", 4)) return ExCmd::Gps;
   if (!strcmp(s, "lang") || !strncmp(s, "lang ", 5)) return ExCmd::Lang;
   if (!strcmp(s, "tz") || !strncmp(s, "tz ", 3)) return ExCmd::Tz;
+  if (!strcmp(s, "style") || !strncmp(s, "style ", 6)) return ExCmd::Style;
   return ExCmd::Unknown;
 }

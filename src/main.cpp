@@ -41,6 +41,7 @@
 #include "wigle_store.h"     // WiGLE API key (NVS primary, SD import path)
 #include "geo.h"            // World-pixel coordinates (has tests)
 #include "nmea.h"           // GPS sentence parsing (has tests)
+#include "style_table.h"      // Map styles from the card (has tests)
 #include "place_lang.h"       // Language of place names, clock offset (has tests)
 #include "gps_fake.h"       // `gps fake` arguments (has tests)
 #include "gps_smooth.h"     // GPS coordinate smoothing (has tests)
@@ -201,6 +202,13 @@ static bool netReady = false;
 // Invalid before NTP sync or on a fully offline boot, during which screenshot
 // filenames fall back to a sequential counter
 static bool timeIsValid() { return time(nullptr) > 1600000000; }
+
+// ---- Map style ----------------------------------------------------------------
+// `:style`, kept in NVS. "" = the built-in colours, which need no file. The others are
+// /styles/NAME.tms, made from a MapLibre style by tools/make-style.sh
+static char gStyle[24] = "";
+static bool gStyleBad = false;         // whether this frame could not read it
+static StyleFile gStyleHead;           // colours and where the zooms are; the zooms stay on the card
 
 // ---- Language and time zone ---------------------------------------------------
 // `:lang` and `:tz`, kept in NVS. The device cannot tell where its user lives
@@ -598,6 +606,52 @@ static bool vtileCacheEnsure(uint8_t z, uint32_t x, uint32_t y, char *outPath, s
 // ---- place labels (off-grid; drawn with M5GFX's built-in Japanese font) -----
 // SDF fonts need 3.86MB for Japanese and don't fit on a board without PSRAM, so
 // **rendering uses M5GFX's flash-resident font.** Placement (rank order, collision avoidance) is hand-rolled.
+static bool styled() { return gStyle[0] != 0; }
+static void stylePath(const char *name, char *out, size_t cap) { snprintf(out, cap, "/styles/%s.tms", name); }
+// Switches to a style. false, and nothing changes: no such file, or not one of ours
+static bool styleUse(const char *name) {
+  if (!*name) { gStyle[0] = 0; return true; }
+  if (!sdReady || !styleNameOk(name)) return false;
+  char p[40]; stylePath(name, p, sizeof(p));
+  if (!SD.exists(p)) return false;
+  File f = SD.open(p, FILE_READ);
+  StyleFile h;
+  const bool ok = f && f.read((uint8_t *)&h, sizeof(h)) == sizeof(h) && h.ok();
+  if (f) f.close();
+  if (!ok) return false;
+  gStyleHead = h;
+  snprintf(gStyle, sizeof(gStyle), "%s", name);
+  return true;
+}
+// Called once the card is there. A style that has gone missing leaves the built-in colours
+static void styleLoad() {
+  Preferences p; p.begin("locale", true);
+  const String n = p.getString("style", "");
+  p.end();
+  if (!styleUse(n.c_str())) gStyle[0] = 0;
+}
+// The table of one zoom, in memory of its own (1 to 5 KB) that the caller frees
+static uint8_t *styleTable(int z, StyleTable *t) {
+  if (z < 0 || z >= StyleFile::ZOOMS) return nullptr;
+  const StyleFile::Zoom &at = gStyleHead.zoom[z];
+  char p[40]; stylePath(gStyle, p, sizeof(p));
+  uint8_t *mem = (uint8_t *)malloc(at.len ? at.len : 1);
+  if (!mem) return nullptr;
+  File f = SD.open(p, FILE_READ);
+  const bool ok = f && f.seek(at.at) && f.read(mem, at.len) == at.len && t->load(mem, at.len);
+  if (f) f.close();
+  if (!ok) { free(mem); gStyleBad = true; return nullptr; }
+  return mem;
+}
+static const StyleFile::Zoom &styleZoom(int z) { return gStyleHead.zoom[z < 0 ? 0 : z >= StyleFile::ZOOMS ? StyleFile::ZOOMS - 1 : z]; }
+static uint16_t mapBackground(int z) { return styled() ? styleZoom(z).background : VtRender::background(); }
+// Each style keeps its own rasters, so going back to one is instant. The id is of the
+// contents: an edited style does not show what the old one drew
+static void rasterPath(int z, int x, int y, char *out, size_t cap) {
+  if (styled()) snprintf(out, cap, "/vtcache/%d/%d/%d.%08lx.r2", z, x, y, (unsigned long)gStyleHead.id);
+  else snprintf(out, cap, "/vtcache/%d/%d/%d.r2", z, x, y);
+}
+
 struct PlaceLabel { char text[48]; int16_t x, y; int rank; };
 static PlaceLabel gLabels[48];
 static int gNLabels = 0;
@@ -635,8 +689,9 @@ struct LabelFileSink : vtile::Sink {
 };
 
 // Greedily place the collected labels in rank order, drawing with M5GFX only those that don't collide
-static void placeAndDrawLabels() {
+static void placeAndDrawLabels(int dataZ) {
   if (!gNLabels) return;
+  const uint16_t ink = styled() ? styleZoom(dataZ).label : TFT_BLACK, halo = styled() ? styleZoom(dataZ).halo : TFT_WHITE;
   // Sort ascending by rank (smaller = more important) via insertion sort (a few dozen entries)
   for (int i = 1; i < gNLabels; i++) {
     PlaceLabel v = gLabels[i]; int j = i - 1;
@@ -668,11 +723,11 @@ static void placeAndDrawLabels() {
       if (!(placed[k].x0 > x1 || placed[k].x1 < x0 || placed[k].y0 > y1 || placed[k].y1 < y0)) { hit = true; break; }
     if (hit) continue;
     placed[np++] = {x0, y0, x1, y1};
-    // Draw a white halo in 4 directions first, then the black text body (for readability)
-    frame.setTextColor(TFT_WHITE);
+    // Draw the halo around it first, then the text itself (for readability)
+    frame.setTextColor(halo);
     for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++)
       if (dx || dy) frame.drawString(L.text, L.x + dx, L.y + dy);
-    frame.setTextColor(TFT_BLACK);
+    frame.setTextColor(ink);
     frame.drawString(L.text, L.x, L.y);
     if (np >= 48) break;
   }
@@ -714,6 +769,9 @@ static bool bakeLabelsFromSource(ByteSource &src, const vtile::LayerIndex *lidx,
 // Never inlined: its LayerIndex is 1.5 KB, and the caller's frame is also live while
 // vtileCacheEnsure() inflates, the deepest call in the firmware (watch `stack=` in [stat]).
 static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const char *rp, const char *pbf) {
+  StyleTable table;
+  uint8_t *tableMem = nullptr;
+  if (styled() && !(tableMem = styleTable(z, &table))) { if (!gStyleBad) gVtLowMem = true; return File(); }
   // Borrow the shared 32 KiB window and split each row into 2B colour + 1B priority plane
   // (528 B/row -> 62 rows/strip = 3 single-pass strips instead of 2 x 8 = 16 passes!).
   // The window is free again by now -- the pbf finished decompressing before this --
@@ -730,7 +788,7 @@ static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const 
   } else {
     const size_t big = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     if (fullCost + 8192 > big) {
-      if (big < VT_RING_MIN) { gVtLowMem = true; return File(); }
+      if (big < VT_RING_MIN) { free(tableMem); gVtLowMem = true; return File(); }
       stripH = (int)((big - 8000) / rowCost);
       if (stripH < 8) stripH = 8;
       if (stripH > VT_RASTER) stripH = VT_RASTER;
@@ -738,7 +796,7 @@ static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const 
     allocMem = (uint8_t *)malloc(rowCost * (size_t)stripH);
   }
   uint8_t *mem = shared ? shared : allocMem;
-  if (!mem) { gVtLowMem = true; return File(); }
+  if (!mem) { free(tableMem); gVtLowMem = true; return File(); }
   uint16_t *rb = (uint16_t *)mem;
   uint8_t *prio = mem + (size_t)VT_RASTER * (size_t)stripH * 2;
 
@@ -760,9 +818,10 @@ static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const 
       r.setSwap(false);
       r.setPriorityPlane(prio);
       r.setView(0, -s0, VT_RASTER);
-      r.clear(VtRender::background());
+      r.clear(mapBackground(z));
       if (haveSrc) {
-        r.renderLayers(src, kVtPaintOrder, kVtPaintOrderN, &lidx);
+        if (tableMem) r.renderStyle(src, table, &lidx);
+        else r.renderLayers(src, kVtPaintOrder, kVtPaintOrderN, &lidx);
       }
       const size_t snb = (size_t)VT_RASTER * (size_t)h * 2;
       ok = (f.write((uint8_t *)rb, snb) == snb);
@@ -777,6 +836,7 @@ static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const 
     if (haveSrc) src.close();
   }
   if (shared) inf::releaseWindow(shared); else free(allocMem);
+  free(tableMem);
   if (!ok) { SD.remove(tp); return File(); }
   SD.remove(rp);
   if (!SD.rename(tp, rp)) { SD.remove(tp); return File(); }
@@ -790,7 +850,7 @@ static __attribute__((noinline)) File bakeTileRaster(int z, int x, int y, const 
 // Open the cached .r2 raster if valid, or bake it (single-pass per strip with priority plane
 // + simultaneous label bake from the same open PBF) and return the open read File.
 static File openOrBakeTileRaster(int z, int x, int y, MapArchiveSession *sess = nullptr) {
-  char rp[48]; snprintf(rp, sizeof(rp), "/vtcache/%d/%d/%d.r2", z, x, y);
+  char rp[52]; rasterPath(z, x, y, rp, sizeof(rp));
   const size_t want = (size_t)VT_RASTER * VT_RASTER * 2;
   {
     File chk = SD.open(rp, FILE_READ);
@@ -1023,7 +1083,7 @@ static bool vectorViewAllCached() {
     for (int tx = tx0; tx <= tx1; tx++) {
       const int wx = (int)(((tx % nt) + nt) % nt);
       char p[52];
-      snprintf(p, sizeof(p), "/vtcache/%d/%d/%d.r2", dataZ, wx, ty);
+      rasterPath(dataZ, wx, ty, p, sizeof(p));
       if (!SD.exists(p)) return false;
       snprintf(p, sizeof(p), "/vtcache/%d/%d/%d.%s.lbl", dataZ, wx, ty, gLang);
       if (!SD.exists(p)) return false;
@@ -1045,11 +1105,11 @@ static void renderVectorView() {
   const int ty0 = fdiv((int)top, pxPerTile), ty1 = fdiv((int)(top + mapH() - 1), pxPerTile);
 
   uint16_t *fb = (uint16_t *)frame.getBuffer();
-  const uint16_t bg = VtRender::background();
+  const uint16_t bg = mapBackground(dataZ);
   const uint16_t bgsw = (uint16_t)((bg << 8) | (bg >> 8));
   for (int i = 0; i < VW * VH; i++) fb[i] = bgsw;    // Fill with the background color
   gNLabels = 0;                                      // Reset the label candidate list
-  gVtLowMem = false;                                 // Whether this frame hit low memory
+  gVtLowMem = gStyleBad = false;                     // Whether this frame hit low memory
 
   const int32_t nt = (int32_t)1 << dataZ;
   for (int ty = ty0; ty <= ty1; ty++) {
@@ -1065,18 +1125,18 @@ static void renderVectorView() {
       loadTileLabels(dataZ, (int)wx, ty, ox, oy, pxPerTile, &sess);
     }
   }
-  placeAndDrawLabels();                          // Place and draw all tiles' labels together, in rank order
+  placeAndDrawLabels(dataZ);                          // Place and draw all tiles' labels together, in rank order
   if (over > 0 && maxZ < 14) {                    // Say why the picture is coarse
     char msg[40]; snprintf(msg, sizeof(msg), "map data ends at zoom %d", maxZ);
     frame.fillRect(0, mapTop(), VW, 11, TFT_BLACK);
     frame.setTextColor(TFT_WHITE, TFT_BLACK);
     frame.drawString(msg, 3, mapTop() + 2);
   }
-  if (gVtLowMem) {                                // Couldn't generate -> don't silently go blank
+  if (gVtLowMem || gStyleBad) {                   // Couldn't generate -> don't silently go blank
     frame.fillRect(0, mapTop(), VW, 11, TFT_BLACK);
     frame.drawFastHLine(0, mapTop(), VW, TFT_YELLOW);
     frame.setTextColor(TFT_YELLOW, TFT_BLACK);
-    frame.drawString("low mem: reboot for offline map", 3, mapTop() + 2);
+    frame.drawString(gStyleBad ? "style file damaged: try :style default" : "low mem: reboot for offline map", 3, mapTop() + 2);
     frame.setTextColor(TFT_WHITE, TFT_BLACK);
   }
 }
@@ -1273,6 +1333,35 @@ static void langCommand(const char *a) {
   if (*a && strcmp(a, gLang)) snprintf(exMsg, sizeof(exMsg), "lang: two letters, like en or ja");
   else snprintf(exMsg, sizeof(exMsg), "lang %s", gLang);
 }
+static void styleCommand(const char *a) {
+  while (*a == ' ') a++;
+  if (*a) {
+    const bool plain = !strcmp(a, "default");
+    if (!styleUse(plain ? "" : a)) { snprintf(exMsg, sizeof(exMsg), "style: no /styles/%.16s.tms", a); return; }
+    Preferences p; p.begin("locale", false); p.putString("style", gStyle); p.end();
+    vectorMode = true;                           // a style says nothing about the online map
+  }
+  int n = snprintf(exMsg, sizeof(exMsg), "style %s", styled() ? gStyle : "default");
+  if (*a || !sdReady) return;
+  // Without a name: also what there is to choose from, as far as it fits
+  File d = SD.open("/styles");
+  const char *sep = " | ";
+  if (styled()) { n += snprintf(exMsg + n, sizeof(exMsg) - n, "%sdefault", sep); sep = " "; }
+  if (!d) return;
+  for (File e = d.openNextFile(); e; e = d.openNextFile()) {
+    const char *name = e.name();
+    if (const char *cut = strrchr(name, '/')) name = cut + 1;
+    const size_t len = strlen(name);
+    if (len > 4 && len < 28 && !strcmp(name + len - 4, ".tms")) {
+      char one[24]; snprintf(one, sizeof(one), "%.*s", (int)(len - 4), name);
+      if (styleNameOk(one) && strcmp(one, gStyle) && n + (int)(strlen(sep) + strlen(one)) < (int)sizeof(exMsg)) {
+        n += snprintf(exMsg + n, sizeof(exMsg) - n, "%s%s", sep, one); sep = " ";
+      }
+    }
+    e.close();
+  }
+  d.close();
+}
 static void tzCommand(const char *a) {
   while (*a == ' ') a++;
   if (*a && !tzParse(a, &gTzMin)) { snprintf(exMsg, sizeof(exMsg), "tz: hours from UTC, like +9 or -3:30"); return; }
@@ -1345,6 +1434,7 @@ static void runEx(const char *raw) {
       gpsCommand(name + 3);
       break;
     case ExCmd::Lang: langCommand(name + 4); dirty = true; break;
+    case ExCmd::Style: styleCommand(name + 5); dirty = true; break;
     case ExCmd::Tz:   tzCommand(name + 2); dirty = true; break;
     case ExCmd::Gpx:
       // **Convert the most recently recorded CSV to GPX.** If still recording, stop it first
@@ -2517,6 +2607,7 @@ void setup() {
 
   banner("sd...");
   sdReady = tilesInitSd(sdLog, sizeof(sdLog), bootLog, sizeof(bootLog));
+  if (sdReady) styleLoad();
   if (!sdReady) {
     // Allocated exactly once, before Wi-Fi, only when SD is unavailable
     for (size_t want = RAM_TILE_LIMIT; want >= 48 * 1024; want -= 16 * 1024) {

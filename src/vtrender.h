@@ -11,6 +11,7 @@
 #include "byte_source.h"
 
 namespace vtile { struct LayerIndex; }
+class StyleTable;
 
 // RGB565 logical value (byte order is matched via swap at write time)
 static inline uint16_t vtRgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -58,6 +59,11 @@ class VtRender {
   // calling renderLayer per name, which is correct but not faster.
   void renderLayers(ByteSource &src, const char *const *names, int n,
                     const vtile::LayerIndex *idx = nullptr);
+
+  // The same with a style from the card instead of the built-in colours. Each feature is drawn
+  // once for every layer of the style that wants it, and the plane, which is required, sorts
+  // them out: the casing of a road lies under every road
+  void renderStyle(ByteSource &src, const StyleTable &style, const vtile::LayerIndex *idx = nullptr);
 
   // One byte per pixel, w*h, owned by the caller and zeroed before each pass. Pass
   // nullptr to go back to unconditional writes, which is what renderLayer alone

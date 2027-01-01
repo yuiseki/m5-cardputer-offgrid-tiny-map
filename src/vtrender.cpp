@@ -6,6 +6,7 @@
 
 #include <string.h>
 
+#include "style_table.h"
 #include "vtile.h"
 
 VtRender::VtRender(uint16_t *fb, int w, int h, int extent)
@@ -300,6 +301,40 @@ static inline int toPx(int32_t v, float scale, int off) {
   return p > 16383 ? 16383 : p < -16383 ? -16383 : p;
 }
 
+// A line `w` px wide, drawn with a round pen. on, off: dashes; `phase` runs on from segment to segment
+static void drawPen(uint16_t *fb, int w, int h, uint8_t *prio, uint8_t pr, int x0, int y0, int x1, int y1,
+                    uint16_t c, int width, int on, int off, int *phase) {
+  const int lo = (width - 1) / 2, hi = width / 2;
+  if ((x0 < -hi && x1 < -hi) || (x0 >= w + lo && x1 >= w + lo) || (y0 < -hi && y1 < -hi) || (y0 >= h + lo && y1 >= h + lo)) return;
+  int8_t cut[32];                            // how much shorter the pen is at each of its rows
+  for (int i = 0; i < width; i++) {
+    const int d = 2 * i + 1 - width;         // twice the distance of the row from the middle
+    int k = 0;
+    while (k < width / 2 && (width - 1 - 2 * k) * (width - 1 - 2 * k) + d * d > width * width) k++;
+    cut[i] = (int8_t)k;
+  }
+  int dx = x1 - x0, dy = y1 - y0;
+  dx = dx < 0 ? -dx : dx; dy = dy < 0 ? -dy : dy;
+  const int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  int err = dx - dy;
+  for (;;) {
+    bool ink = true;
+    if (off) { ink = *phase < on; if (++*phase >= on + off) *phase = 0; }
+    if (ink && x0 >= -hi && x0 < w + lo) for (int i = 0; i < width; i++) {
+      const int y = y0 - lo + i;
+      if (y < 0 || y >= h) continue;
+      int a = x0 - lo + cut[i], b = x0 + hi - cut[i];
+      if (a < 0) a = 0;
+      if (b >= w) b = w - 1;
+      fillSpan(fb, w, y, a, b, c, prio, pr);
+    }
+    if (x0 == x1 && y0 == y1) break;
+    const int e2 = 2 * err;
+    if (e2 > -dy) { err -= dy; x0 += sx; }
+    if (e2 < dx)  { err += dx; y0 += sy; }
+  }
+}
+
 struct VtSink : vtile::Sink {
   VtRender *r;
   const char *layer;               // the layer currently being drawn
@@ -309,6 +344,11 @@ struct VtSink : vtile::Sink {
   const char *const *names = nullptr;
   int nNames = 0;
 
+  const StyleTable *style = nullptr;         // instead of names and styleFor()
+  int source = -1, hits = 0;
+  StylePaint hit[StyleTable::MAX_HITS];
+  uint16_t ink(uint16_t c) const { return r->swap_ ? (uint16_t)((c << 8) | (c >> 8)) : c; }
+
   int indexOf(const char *name) const {
     const char c0 = name[0];
     for (int i = 0; i < nNames; i++)
@@ -317,11 +357,13 @@ struct VtSink : vtile::Sink {
   }
 
   bool wantLayer(const char *name) override {
+    if (style) { for (source = style->sources() - 1; source >= 0 && strcmp(name, style->source(source)); ) source--; return source >= 0; }
     if (!names) return !strcmp(name, layer);
     return indexOf(name) >= 0;
   }
 
   void beginLayer(const char *name, int) override {
+    if (style) { wantLayer(name); hits = 0; return; }
     if (names) {
       layer = name;
       const int i = indexOf(name);
@@ -330,6 +372,7 @@ struct VtSink : vtile::Sink {
     isBoundaryLowZ = (r->zoom_ < 10 && eq(layer, "boundary"));
   }
   bool wantTags() override {
+    if (style) return source >= 0 && style->needsTags(source);
     // Layers whose style does not depend on any tag need zero tag parsing!
     if (eq(layer, "water") || eq(layer, "waterway") || eq(layer, "building") || eq(layer, "park"))
       return false;
@@ -341,13 +384,15 @@ struct VtSink : vtile::Sink {
   void flushFill() {
     if (gPolyR > 0) {
       gRingStart[gPolyR] = gPolyN;
-      fillRings(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gPx, gPy, gRingStart, gPolyR, cur.color);
+      if (style) { for (int i = 0; i < hits; i++) if (hit[i].kind == StyleTable::Fill) fillRings(r->fb_, r->w_, r->h_, r->prio_, hit[i].prio, gPx, gPy, gRingStart, gPolyR, ink(hit[i].color)); }
+      else fillRings(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gPx, gPy, gRingStart, gPolyR, cur.color);
     }
     gPolyN = 0; gPolyR = 0;
   }
 
-  void feature(vtile::GeomType, const vtile::Tags &tags) override {
+  void feature(vtile::GeomType type, const vtile::Tags &tags) override {
     flushFill();
+    if (style) { hits = source < 0 ? 0 : style->match(source, tags, type, hit); return; }
     char cls[24];
     const char *clsPtr = (tags.nPairs > 0 && tags.str("class", cls, sizeof(cls))) ? cls : nullptr;
     cur = styleFor(layer, clsPtr, r->over_, r->zoom_);
@@ -357,7 +402,30 @@ struct VtSink : vtile::Sink {
   void endLayer() override { flushFill(); }
   int resolution() override { return (int)(0.5f / r->scale_); }   // half a pixel
 
-  void part(const vtile::Pt *pts, int n, vtile::GeomType, bool) override {
+  // The lines of a style, and whether the ring has to be kept for its fills
+  bool strokes(const vtile::Pt *pts, int n, bool closed) {
+    bool fills = false;
+    for (int i = 0; i < hits; i++) {
+      const StylePaint &p = hit[i];
+      const bool fill = p.kind == StyleTable::Fill;
+      fills |= fill;
+      if (fill && !p.hasEdge) continue;
+      const int width = fill ? 1 : p.width < 1 ? 1 : p.width > 32 ? 32 : p.width;
+      const uint16_t c = ink(fill ? p.edge : p.color);
+      int phase = 0, ax = toPx(pts[0].x, r->scale_, r->offx_), ay = toPx(pts[0].y, r->scale_, r->offy_);
+      for (int k = 1; k < n + (closed ? 1 : 0); k++) {
+        const vtile::Pt &q = pts[k % n];
+        const int bx = toPx(q.x, r->scale_, r->offx_), by = toPx(q.y, r->scale_, r->offy_);
+        if (bx == ax && by == ay && k > 1) continue;
+        drawPen(r->fb_, r->w_, r->h_, r->prio_, p.prio, ax, ay, bx, by, c, width, fill ? 0 : p.on, fill ? 0 : p.off, &phase);
+        ax = bx; ay = by;
+      }
+    }
+    return fills;
+  }
+
+  void part(const vtile::Pt *pts, int n, vtile::GeomType type, bool closed) override {
+    if (style) { if (n < 2 || !hits || !strokes(pts, n, closed) || type != vtile::GeomType::Polygon) return; cur.line = false; cur.radius = 0; }
     if (n < 2 || cur.radius < 0) return;
     if (cur.line) {
       const int m = (n < vtile::VTILE_MAX_RING) ? n : vtile::VTILE_MAX_RING;
@@ -382,7 +450,8 @@ struct VtSink : vtile::Sink {
         gTmpX[i] = (int16_t)toPx(pts[i].x, r->scale_, r->offx_);
         gTmpY[i] = (int16_t)toPx(pts[i].y, r->scale_, r->offy_);
       }
-      fillRing(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX, gTmpY, m, cur.color);
+      if (style) { for (int i = 0; i < hits; i++) if (hit[i].kind == StyleTable::Fill) fillRing(r->fb_, r->w_, r->h_, r->prio_, hit[i].prio, gTmpX, gTmpY, m, ink(hit[i].color)); }
+      else fillRing(r->fb_, r->w_, r->h_, r->prio_, r->curPrio_, gTmpX, gTmpY, m, cur.color);
     }
   }
 };
@@ -416,5 +485,18 @@ void VtRender::renderLayer(ByteSource &src, const char *layerName) {
   sink.cur = {vtRgb(0xCC, 0xCC, 0xCC), false, 0};
   gPolyN = 0; gPolyR = 0;
   vtile::walk(src, sink);
+  sink.flushFill();
+}
+
+void VtRender::renderStyle(ByteSource &src, const StyleTable &style, const vtile::LayerIndex *idx) {
+  if (!prio_) return;
+  VtSink sink;
+  sink.r = this;
+  sink.style = &style;
+  sink.layer = "";
+  sink.cur = {0, false, 0};
+  gPolyN = 0; gPolyR = 0;
+  if (idx) vtile::walkIndexed(src, *idx, sink);
+  else     vtile::walk(src, sink);
   sink.flushFill();
 }

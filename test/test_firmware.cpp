@@ -597,6 +597,39 @@ static void vectorCacheIsReused() {
   OK(first == std::string((const char *)frame.getBuffer(), 64800));
   ex("vtclear"); OK(!fake::card.has("/vtcache"));
 }
+// :style picks a table from the card. Each keeps its own rasters
+static std::string file(const char *p) { std::string s; FILE *f = fopen(p, "rb"); if (!f) return s; char b[4096]; size_t n; while ((n = fread(b, 1, sizeof(b), f)) > 0) s.append(b, n); fclose(f); return s; }
+static void stylesFromTheCard() {
+  const std::string dark = file("styles/dark.tms"); OK(dark.size() > 1000);
+  StyleFile h; memcpy(&h, dark.data(), sizeof(h));
+  fake::card.put("/map.pmtiles", world(3, worldTile()));
+  fake::card.put("/styles/dark.tms", dark); fake::card.put("/styles/red.tms", file("styles/red.tms"));
+  fake::card.put("/styles/notes.txt", "x"); fake::card.put("/styles/broken.tms", "TMS1"); fake::card.put("/styles/cut.tms", dark.substr(0, 300));
+  boot(true, false); zoom = 3; cmd("center 0 0");
+  EQ(frame.at(130, 40), WATER);
+  ex("style"); OK(onScreen("style default | ")); OK(onScreen("dark")); OK(!onScreen("notes"));
+  ex("style dark"); OK(onScreen("style dark"));
+  EQ(frame.at(100, 40), h.zoom[3].background); EQ(frame.at(130, 40), 0x228F);
+  ex("style"); OK(onScreen("style dark | default")); OK(onScreen("red"));
+  wx18 += 187 << 15; wy18 += 128 << 15; dirty = true; settle(); OK(onScreen("Tokyo"));
+  bool white = false; for (auto &t : fake::shown) white |= t.s == "Tokyo" && t.color == TFT_WHITE; OK(white);      // the text of the style, not the built-in black
+  cmd("center 0 0");
+  const std::string styledView((const char *)frame.getBuffer(), 64800);
+  OK(fake::card.has("/vtcache/3/4/4.r2"));
+  // Nothing of it works, and nothing changes
+  for (const char *s : {"style nope", "style ../map", "style broken", "style dark x"}) { ex(s); OK(onScreen("style: no /styles/")); EQS(gStyle, "dark"); }
+  gStyle[0] = 0; styleLoad(); EQS(gStyle, "dark");             // kept over a restart
+  ex("style default"); EQ(frame.at(130, 40), WATER);
+  fake::card.nodes.erase("/map.pmtiles");                      // both are in the cache by now
+  for (auto it = fake::card.nodes.begin(); it != fake::card.nodes.end();) it = contains(it->first, ".pbf") ? fake::card.nodes.erase(it) : std::next(it);
+  ex("style dark"); fake::nowMs += 4100; tick(3);
+  OK(!memcmp(styledView.data(), frame.getBuffer(), 240 * 100 * 2));
+  ex("style default"); EQ(frame.at(130, 40), WATER);
+  // The header is there but the zoom is not: said, and the map does not hang
+  fake::card.put("/map.pmtiles", world(3, worldTile()));
+  ex("style cut"); EQS(gStyle, "cut"); zoom = 2; dirty = true; settle(); OK(onScreen("style file damaged")); OK(!onScreen("low mem"));
+  fake::card.nodes.erase("/styles/cut.tms"); styleLoad(); EQS(gStyle, "");      // gone: the built-in colours
+}
 static void vectorOverzoom() {
   // Beyond z14 the z14 tile is enlarged. 35.68N 139.77E is z14/14552/6451.
   std::map<uint64_t, std::string> t;
@@ -776,7 +809,7 @@ int main() {
   RUN(trackToGpxFile); RUN(trackNeedsCardAndClock); RUN(gpxSkipsTornLine);
   RUN(wigleLocates); RUN(wigleErrorsAreNotCached); RUN(wigleLowMemory); RUN(wigleNoKey);
   RUN(esprecShot); RUN(m5shot); RUN(bmpShot);
-  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
+  RUN(vectorDraws); RUN(vectorCacheIsReused); RUN(stylesFromTheCard); RUN(shallowArchiveIsEnlarged); RUN(firstBootWithMapSkipsWifiSetup); RUN(firstBootWithoutMapOffersWifi); RUN(commandLineDoesNotRedrawTheMap); RUN(vectorOverzoom); RUN(vectorLowMemorySaysSo);
   RUN(vectorCardFull); RUN(vectorDamagedCache); RUN(vectorDamagedArchive); RUN(longLabelIsCutBetweenCharacters);
   RUN(labelsOfNeighbouringTiles); RUN(labelsKeepTheImportant); RUN(labelsMakeWay); RUN(tlsStaysOffTheHeap);
   RUN(serialOverflow); RUN(statLine);
