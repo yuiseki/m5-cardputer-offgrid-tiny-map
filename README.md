@@ -265,8 +265,8 @@ from the old one are not shown.
 
 ### Map styles
 
-Copy `styles/dark.tms` and `styles/red.tms` from this repository to a folder `/styles` on the
-card, then type `:style dark`. The choice is remembered over a restart.
+Copy `dark.tms` and `red.tms`, from the release or from `styles/` here, to a folder `/styles`
+on the card, then type `:style dark`. The choice is remembered over a restart.
 
 Any [MapLibre style](https://maplibre.org/maplibre-style-spec/) for OpenMapTiles data can be
 turned into such a file, OSM Bright or Positron for example. This needs a PC with g++:
