@@ -24,6 +24,11 @@ The same places with `:lang ja`:
 |:---:|:---:|
 | ![Tokyo in Japanese](images/zoom-tokyo.ja.png) | ![Haneda Airport in Japanese](images/zoom-airport.ja.png) |
 
+And in other colours, with `:style dark` and `:style red`:
+
+| ![Osaka, default style](images/style-default.en.png)<br>`:style default` | ![Osaka, dark style](images/style-dark.en.png)<br>`:style dark` | ![Osaka, red style](images/style-red.en.png)<br>`:style red`, easy on eyes used to the dark |
+|:---:|:---:|:---:|
+
 ## Why it is fun
 
 * **The planet is in there.** One 78 GiB `planet.pmtiles` on a 128 GB card, zoom 0
@@ -37,6 +42,8 @@ The same places with `:lang ja`:
   `:wigle` estimates the position from nearby Wi-Fi access points.
 * **It speaks your language.** Place names are in English by default. `:lang ja`,
   `:lang de` or `:lang fr` switches them, offline, wherever OpenStreetMap has the name.
+* **It takes MapLibre styles.** A PC boils a style down to a table of a few kilobytes,
+  and `:style` switches between [those on the card](#map-styles).
 * **It gets faster as you use it.** Each tile is drawn once and kept on the card.
 * **It goes online if you want it to.** Raster tiles over Wi-Fi from a list of
   servers you can edit, also kept on the card.
@@ -121,6 +128,7 @@ not form a usable cross on its key matrix.
 | `:wigle` | Estimate the position from Wi-Fi access points |
 | `:gps fake <place>` | [Simulate a position](#simulating-a-position); `:gps real` ends it |
 | `:lang <code>` | [Language of the place names](#language-and-clock): `en`, `ja`, `de`... |
+| `:style <name>` | [Colours of the map](#map-styles): `default`, or a file in `/styles`. Without a name, lists them |
 | `:tz <offset>` | Set the clock's offset from UTC, like `+9` or `-3:30` |
 | `:log` | Start or stop a GPS track log |
 | `:gpx` | Convert the last track log to GPX |
@@ -254,6 +262,31 @@ pmtiles extract planet.pmtiles map.pmtiles --maxzoom=8                    # the 
 
 When you change the map on a card you already used, run `:vtclear` so that tiles drawn
 from the old one are not shown.
+
+### Map styles
+
+Copy `styles/dark.tms` and `styles/red.tms` from this repository to a folder `/styles` on the
+card, then type `:style dark`. The choice is remembered over a restart.
+
+Any [MapLibre style](https://maplibre.org/maplibre-style-spec/) for OpenMapTiles data can be
+turned into such a file, OSM Bright or Positron for example. This needs a PC with g++:
+
+```sh
+tools/make-style.sh my-style.json mine.tms     # says what it had to leave out
+```
+
+The device could not read the JSON itself: it is often larger than all the free memory. So
+the expressions are worked out on the PC for each zoom, and what is left for the device is
+a few comparisons for each feature.
+
+* Drawn: backgrounds, fills with their outlines, lines with widths and dashes, filters, and
+  the colour of place names.
+* Blended with the background colour instead of what is below: anything translucent.
+* Left out: icons, patterns, names other than those of places, hillshades and raster layers,
+  and calculations between properties.
+
+Every style keeps its own drawn tiles on the card, so the first look at a place takes a few
+seconds for each style and going back to one is instant. `:vtclear` removes them all.
 
 ### Online raster tiles (optional)
 

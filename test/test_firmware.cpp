@@ -616,6 +616,8 @@ static void stylesFromTheCard() {
   cmd("center 0 0");
   const std::string styledView((const char *)frame.getBuffer(), 64800);
   OK(fake::card.has("/vtcache/3/4/4.r2"));
+  fake::web = [](const std::string &) { return fake::Reply{200, "abc"}; };
+  cmd("dl http://192.0.2.1/x /new/x.tms"); EQS(fake::card.get("/new/x.tms"), "abc");      // makes the folder
   // Nothing of it works, and nothing changes
   for (const char *s : {"style nope", "style ../map", "style broken", "style dark x"}) { ex(s); OK(onScreen("style: no /styles/")); EQS(gStyle, "dark"); }
   gStyle[0] = 0; styleLoad(); EQS(gStyle, "dark");             // kept over a restart

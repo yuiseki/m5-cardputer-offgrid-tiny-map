@@ -2273,6 +2273,7 @@ static void handleCommand(const char *cmd) {
     h2.setUserAgent(TILE_UA); h2.setTimeout(30000);
     const int code = h2.GET();
     if (code != HTTP_CODE_OK) { Serial.printf("ok dl code=%d\n", code); h2.end(); return; }
+    if (char *cut = strrchr(path, '/')) if (cut != path) { *cut = 0; SD.mkdir(path); *cut = '/'; }    // e.g. /styles
     File wf = SD.open(path, FILE_WRITE);
     const int wrote = wf ? h2.writeToStream(&wf) : -1;
     if (wf) wf.close();
