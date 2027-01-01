@@ -39,6 +39,8 @@ struct Card {
   std::map<std::string, std::shared_ptr<Node>> nodes;
   // Fault injection
   long long spaceLeft = -1;                       // bytes until "disk full"; -1 = unlimited
+  long long failAfter = -1;                       // one write fails after so many bytes, the next ones do not
+  int losesTail = 0;                              // so many close() lose what was still in the buffer, and do not say so
   bool renameFails = false;
   std::string readOnlyPath;                       // opening this path for write fails
   // Counters
@@ -96,7 +98,10 @@ class File : public Stream {
   File() {}
   explicit File(std::shared_ptr<FileImpl> p) : p_(std::move(p)) {}
   operator bool() const { return p_ && p_->node; }
-  void close() { if (p_) p_->node.reset(); }
+  void close() {
+    if (*this && p_->canWrite && fake::card.losesTail > 0 && p_->pos > 100) { fake::card.losesTail--; p_->node->data.resize((size_t)p_->pos - 100); }
+    if (p_) p_->node.reset();
+  }
   size_t size() const { return *this ? (size_t)p_->node->size() : 0; }
   size_t position() const { return *this ? (size_t)p_->pos : 0; }
   bool isDirectory() const { return *this && p_->node->dir; }
@@ -106,6 +111,7 @@ class File : public Stream {
   using Print::write;
   size_t write(const uint8_t *b, size_t n) override {
     if (!*this || !p_->canWrite || p_->node->dir) return 0;
+    if (fake::card.failAfter >= 0 && (fake::card.failAfter -= (long long)n) < 0) return 0;
     if (fake::card.spaceLeft >= 0) {
       n = (size_t)std::min<long long>((long long)n, fake::card.spaceLeft);
       fake::card.spaceLeft -= (long long)n;
@@ -160,6 +166,7 @@ class FS {
           if (fake::Card::parent(kv.first) == p) f->children.push_back(kv.first);
       } else {
         f->node = c.nodes[p];
+        f->canWrite = mode[1] == '+';
       }
       return File(f);
     }

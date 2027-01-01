@@ -2407,53 +2407,68 @@ static void consoleWigle(const char *cmd) {
 static void download(const char *url, char *path) {
   static const char *const PART = "/dl.part";
   static const size_t BUF = 2048;
+  static const uint32_t STEP = 1000000;
   uint8_t *buf = (uint8_t *)malloc(BUF);
   if (!buf) { Serial.println("ok dl: low memory"); return; }
-  uint32_t have = 0, most = 0;
+  uint32_t have = 0, safe = 0, most = 0;           // safe: closed, and the card says it is there
   int stuck = 0, breaks = 0;
   char why[40] = "";
   bool whole = false;
+  // A card refuses a write now and then, once in some 50 MB on the one this was written with,
+  // and takes the next one. So that is no more the end than a broken connection is.
   while (!whole && !why[0]) {
+    bool cardFailed = false;
+    have = safe;
     WiFiClient c; HTTPClient h;
     if (!h.begin(c, url)) { snprintf(why, sizeof(why), "begin failed"); break; }
     h.setUserAgent(TILE_UA); h.setTimeout(15000);
     if (have) { char r[24]; snprintf(r, sizeof(r), "bytes=%lu-", (unsigned long)have); h.addHeader("Range", r); }
     const int code = h.GET();
     if (code == HTTP_CODE_OK || (have && code == HTTP_CODE_PARTIAL_CONTENT)) {
-      if (code == HTTP_CODE_OK) have = 0;        // from the start, whatever was asked
+      if (code == HTTP_CODE_OK) have = safe = 0;   // from the start, whatever was asked
       const int size = h.getSize();
       const uint32_t end = size < 0 ? 0 : have + (uint32_t)size;
-      File f = SD.open(PART, have ? FILE_APPEND : FILE_WRITE);
-      if (!f) snprintf(why, sizeof(why), "cannot write to the card");
       WiFiClient *in = h.getStreamPtr();
-      uint32_t heard = millis();
-      while (!why[0] && !(end && have >= end)) {
-        const int ready = in->available();
-        if (ready <= 0) {
-          if (!h.connected() || millis() - heard > 15000) break;
-          delay(1); continue;
+      bool more = true;
+      while (more && !cardFailed) {                // a step at a time
+        File f = SD.open(PART, have ? "r+" : FILE_WRITE);
+        if (!f || (have && !f.seek(have))) { cardFailed = true; break; }
+        const uint32_t stop = have + STEP;
+        uint32_t heard = millis();
+        while (have < stop) {
+          if (end && have >= end) { more = false; break; }
+          const int ready = in->available();
+          if (ready <= 0) {
+            if (!h.connected() || millis() - heard > 15000) { more = false; break; }
+            delay(1); continue;
+          }
+          size_t n = (size_t)ready < BUF ? (size_t)ready : BUF;
+          if (n > stop - have) n = stop - have;
+          if (end && n > end - have) n = end - have;
+          const int got = in->read(buf, n);
+          if (got <= 0) { delay(1); continue; }
+          heard = millis();
+          if (f.write(buf, got) != (size_t)got) { cardFailed = true; break; }
+          have += got;
         }
-        size_t n = (size_t)ready < BUF ? (size_t)ready : BUF;
-        if (end && n > end - have) n = end - have;
-        const int got = in->read(buf, n);
-        if (got <= 0) { delay(1); continue; }
-        heard = millis();
-        if (f.write(buf, got) != (size_t)got) { snprintf(why, sizeof(why), "card write failed at %lu", (unsigned long)have); break; }
-        have += got;
-        if (have / 1000000 != (have - got) / 1000000)          // minutes of silence look like a hang
-          Serial.printf("  dl %lu of %lu MB\n", (unsigned long)(have / 1000000), (unsigned long)(end / 1000000));
+        f.close();                                 // does not say whether it worked, so look
+        if (cardFailed) break;
+        File is = SD.open(PART);
+        if (!is || is.size() < have) { cardFailed = true; break; }
+        is.close();
+        safe = have;
+        if (have >= stop) Serial.printf("  dl %lu of %lu MB\n", (unsigned long)(have / STEP), (unsigned long)(end / STEP));
       }
-      if (f) f.close();
-      whole = !why[0] && (end ? have == end : size < 0);
+      whole = !cardFailed && (end ? have == end : size < 0);
     } else if (code > 0) {
       snprintf(why, sizeof(why), "code=%d", code);
     }
     h.end();
     if (whole || why[0]) break;
     breaks++;
-    stuck = have > most ? 0 : stuck + 1;
-    if (have > most) most = have;
-    if (stuck >= 5) snprintf(why, sizeof(why), "connection lost at %lu", (unsigned long)have);
+    stuck = safe > most ? 0 : stuck + 1;
+    if (safe > most) most = safe;
+    if (stuck >= 5) snprintf(why, sizeof(why), "%s at %lu", cardFailed ? "card write failed" : "connection lost", (unsigned long)have);
     else delay(1000);
   }
   free(buf);

@@ -648,7 +648,14 @@ static void downloads() {
   fake::cutAfter = 0; fake::ranges = true;
   const std::string big(2500000, 'x');                                      // a long one says how far it is
   fake::web = [&](const std::string &) { return fake::Reply{200, big}; };
-  const std::string said = cmd("dl http://192.0.2.1/p /big"); OK(contains(said, "  dl 1 of 2 MB")); OK(contains(said, "  dl 2 of 2 MB")); OK(contains(said, "ok dl /big 2500000 B"));
+  const std::string said = cmd("dl http://192.0.2.1/p /big"); OK(contains(said, "  dl 1 of 2 MB")); OK(contains(said, "  dl 2 of 2 MB")); OK(contains(said, "ok dl /big 2500000 B breaks=0"));
+  std::string mixed(2500000, 0); for (size_t i = 0; i < mixed.size(); i++) mixed[i] = (char)(i * 31 >> 7);
+  fake::web = [&](const std::string &) { return fake::Reply{200, mixed}; };
+  fake::requests.clear(); fake::card.failAfter = 1700000;                   // the card refuses one write: again from the last megabyte that is there
+  OK(contains(cmd("dl http://192.0.2.1/p /big"), "ok dl /big 2500000 B breaks=1")); OK(fake::card.get("/big") == mixed); EQ(fake::requests.size(), 2u); OK(fake::requests[1].from >= 1000000 && fake::requests[1].from < 1010000);
+  for (int lost = 1; lost <= 3; lost++) { fake::card.losesTail = lost; OK(contains(cmd("dl http://192.0.2.1/p /big"), "ok dl /big 2500000 B")); OK(fake::card.get("/big") == mixed); }
+  fake::card.put("/places.idx", "old"); fake::card.spaceLeft = 1500000;     // full
+  OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "ok dl: card write failed")); EQS(fake::card.get("/places.idx"), "old"); OK(!fake::card.has("/dl.part")); fake::card.spaceLeft = -1;
   fake::web = [&](const std::string &) { return fake::Reply{404, "no"}; };
   OK(contains(cmd("dl http://192.0.2.1/p /places.idx"), "404")); EQS(fake::card.get("/places.idx"), "old");
 }
